@@ -26,6 +26,7 @@ import { useOrb } from '../context/OrbContext';
 import { CountUp } from '../components/CountUp';
 import { Skeleton } from '../components/Skeleton';
 import { Reveal } from '../components/Reveal';
+import { InfoPopover } from '../components/InfoPopover';
 
 interface InventoryItem {
   id: number;
@@ -580,9 +581,13 @@ export const InventoryCatalogView: React.FC = () => {
                 <th className="py-3.5 px-4">Category</th>
                 <th className="py-3.5 px-4 text-center">Bin Location</th>
                 <th className="py-3.5 px-4 text-right">Available Stock</th>
-                <th className="py-3.5 px-4 text-right">Reorder Buffer</th>
-                <th className="py-3.5 px-4 text-right">Unit Cost</th>
-                <th className="py-3.5 px-4 text-center">Status</th>
+                <th className="py-3.5 px-4 text-right">
+                  <span className="inline-flex items-center gap-1">Reorder Buffer <InfoPopover termKey="reorder_level" /></span>
+                </th>
+                {user?.role !== 'storekeeper' && <th className="py-3.5 px-4 text-right">Unit Cost</th>}
+                <th className="py-3.5 px-4 text-center">
+                  <span className="inline-flex items-center gap-1">Status <InfoPopover termKey="status_ok_low_critical_out_dead" /></span>
+                </th>
                 <th className="py-3.5 px-4 text-center">Actions</th>
               </tr>
             </thead>
@@ -654,9 +659,11 @@ export const InventoryCatalogView: React.FC = () => {
                         </td>
 
                         {/* Unit Cost */}
-                        <td className="py-2 px-4 text-right font-mono text-muted">
-                          ₹{(item.unit_cost || 0).toLocaleString('en-IN')}
-                        </td>
+                        {user?.role !== 'storekeeper' && (
+                          <td className="py-2 px-4 text-right font-mono text-muted">
+                            ₹{(item.unit_cost || 0).toLocaleString('en-IN')}
+                          </td>
+                        )}
 
                         {/* Status Chip in required soft tints */}
                         <td className="py-2 px-4 text-center">

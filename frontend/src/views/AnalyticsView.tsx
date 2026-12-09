@@ -23,9 +23,17 @@ import {
 } from 'recharts';
 import { apiFetch } from '../api/client';
 import { Skeleton } from '../components/Skeleton';
+import { InfoPopover } from '../components/InfoPopover';
 
 export const AnalyticsView: React.FC = () => {
   const [activeTab, setActiveTab] = useState<'abc-xyz' | 'forecast' | 'what-if'>('abc-xyz');
+
+  // Fetch Portfolio Forecast Accuracy
+  const { data: portfolio, isLoading: portfolioLoading, refetch: refetchPortfolio } = useQuery({
+    queryKey: ['/api/analytics/portfolio-accuracy'],
+    queryFn: () => apiFetch('/api/analytics/portfolio-accuracy'),
+    staleTime: 60000,
+  });
 
   // Fetch ABC-XYZ
   const { data: rawAbc, isLoading: abcLoading, refetch: refetchAbc } = useQuery({
@@ -96,6 +104,17 @@ export const AnalyticsView: React.FC = () => {
           }`}
         >
           ABC-XYZ Matrix
+        </button>
+
+        <button
+          onClick={() => setActiveTab('forecast')}
+          className={`px-4 py-2 rounded-pill text-xs font-semibold transition-all ${
+            activeTab === 'forecast'
+              ? 'bg-ink-light dark:bg-white text-white dark:text-ink-light shadow-sm'
+              : 'bg-black/5 dark:bg-white/10 text-muted hover:text-ink-light'
+          }`}
+        >
+          Forecast Accuracy &amp; Methods
         </button>
 
         <button
@@ -236,6 +255,142 @@ export const AnalyticsView: React.FC = () => {
                         </tr>
                       );
                     })
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ==================================================================== */}
+      {/* 1b. FORECAST ACCURACY & METHODS                                      */}
+      {/* ==================================================================== */}
+      {activeTab === 'forecast' && (
+        <div className="space-y-6">
+          {/* Synthetic Data Marker */}
+          {portfolio?.has_synthetic_data && (
+            <div className="px-4 py-2.5 rounded-2xl bg-amber-500/10 border border-amber-500/30 text-xs text-amber-700 dark:text-amber-300 flex items-center justify-between">
+              <span>
+                <strong>Synthetic Demo Data Active:</strong> Historical demand includes structured synthetic demo movements (fast-mover seasonality + sporadic slow movers + injected anomalies).
+              </span>
+              <span className="font-mono text-[10px] uppercase px-2 py-0.5 rounded-full bg-amber-500/20">
+                synthetic demo data
+              </span>
+            </div>
+          )}
+
+          {/* Portfolio KPIs */}
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+            <div className="bg-card-light dark:bg-card-dark rounded-card p-5 border border-hairline-light dark:border-hairline-dark shadow-bento">
+              <div className="text-xs text-muted font-medium flex items-center gap-1">
+                Portfolio Accuracy (Vol-Weighted) <InfoPopover termKey="forecast_accuracy" />
+              </div>
+              <div className="text-2xl font-bold mt-1 font-mono text-emerald-500">
+                {Number(portfolio?.portfolio_accuracy_pct || 0)}%
+              </div>
+              <div className="text-[11px] text-muted mt-1 flex items-center gap-1">
+                Volume-weighted WAPE: {Number(portfolio?.portfolio_wape || 0)}% <InfoPopover termKey="wape" />
+              </div>
+            </div>
+
+            <div className="bg-card-light dark:bg-card-dark rounded-card p-5 border border-hairline-light dark:border-hairline-dark shadow-bento">
+              <div className="text-xs text-muted font-medium flex items-center gap-1">
+                Reliable SKUs <InfoPopover termKey="reliable_forecast" />
+              </div>
+              <div className="text-2xl font-bold mt-1 font-mono">
+                {Number(portfolio?.reliable_skus || 0)} / {Number(portfolio?.total_skus || 0)}
+              </div>
+              <div className="text-[11px] text-muted mt-1">WAPE ≤ 50% on 8-week test</div>
+            </div>
+
+            <div className="bg-card-light dark:bg-card-dark rounded-card p-5 border border-hairline-light dark:border-hairline-dark shadow-bento">
+              <div className="text-xs text-muted font-medium flex items-center gap-1">
+                Mean SKU WAPE <InfoPopover termKey="wape" />
+              </div>
+              <div className="text-2xl font-bold mt-1 font-mono">
+                {Number(portfolio?.mean_wape || 0)}%
+              </div>
+              <div className="text-[11px] text-muted mt-1">Across all active SKUs</div>
+            </div>
+
+            <div className="bg-card-light dark:bg-card-dark rounded-card p-5 border border-hairline-light dark:border-hairline-dark shadow-bento">
+              <div className="text-xs text-muted font-medium flex items-center gap-1">
+                Median SKU WAPE <InfoPopover termKey="wape" />
+              </div>
+              <div className="text-2xl font-bold mt-1 font-mono">
+                {Number(portfolio?.median_wape || 0)}%
+              </div>
+              <div className="text-[11px] text-muted mt-1">50th percentile error</div>
+            </div>
+          </div>
+
+          {/* Plain-language Explanation Box */}
+          <div className="bg-card-light dark:bg-card-dark rounded-card p-5 border border-sage/30 shadow-bento space-y-2 text-xs">
+            <h3 className="text-sm font-bold text-ink-light dark:text-ink-dark">
+              What this model does, how it is measured, why some SKUs are unreliable
+            </h3>
+            <p className="text-muted leading-relaxed">
+              <strong>What this model does:</strong> For each SKU, we test Naive, 8-week Moving Average, Simple Exponential Smoothing, Holt&apos;s Linear Trend, and Croston-SBA (for intermittent spares) on an 8-week validation window and pick the lowest-error method.
+            </p>
+            <p className="text-muted leading-relaxed">
+              <strong>How it is measured:</strong> The selected method is evaluated on a separate, held-out 8-week test window using volume-weighted WAPE (total absolute error ÷ total actual units), Bias (signed over/under-forecast %), and MASE (error relative to a 1-step naive baseline; &lt; 1.0 beats naive).
+            </p>
+            <p className="text-muted leading-relaxed">
+              <strong>Why some SKUs are unreliable:</strong> Slow-moving or sporadic welding spares with mostly zero-demand weeks or sudden bulk project orders have unpredictable timing, causing WAPE &gt; 50% even with Croston-SBA.
+            </p>
+          </div>
+
+          {/* Per-SKU Method & Accuracy Table */}
+          <div className="bg-card-light dark:bg-card-dark rounded-card shadow-bento border border-hairline-light dark:border-hairline-dark overflow-hidden">
+            <div className="p-4 border-b border-hairline-light dark:border-hairline-dark flex items-center justify-between">
+              <h3 className="text-sm font-semibold">Per-SKU Selected Method &amp; 8-Week Test Metrics</h3>
+              <button
+                type="button"
+                onClick={() => refetchPortfolio()}
+                className="text-xs text-sage hover:underline"
+              >
+                Refresh
+              </button>
+            </div>
+            <div className="overflow-x-auto max-h-[460px]">
+              <table className="w-full text-left text-xs border-collapse">
+                <thead className="sticky top-0 bg-card-light/95 dark:bg-card-dark/95 border-b border-hairline-light dark:border-hairline-dark text-[11px] font-semibold text-muted uppercase">
+                  <tr>
+                    <th className="py-3 px-4">SKU</th>
+                    <th className="py-3 px-4">Part</th>
+                    <th className="py-3 px-4">Method Used</th>
+                    <th className="py-3 px-4 text-right">WAPE</th>
+                    <th className="py-3 px-4 text-right">Bias</th>
+                    <th className="py-3 px-4 text-right">MASE</th>
+                    <th className="py-3 px-4 text-center">Reliable</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-hairline-light dark:divide-hairline-dark">
+                  {portfolioLoading ? (
+                    <tr><td colSpan={7} className="p-6"><Skeleton className="h-8 w-full" /></td></tr>
+                  ) : (
+                    (portfolio?.skus || []).slice(0, 30).map((s: any) => (
+                      <tr key={s.sku} className="h-12 hover:bg-black/2 dark:hover:bg-white/2">
+                        <td className="py-2 px-4 font-mono font-bold text-sage">{s.sku}</td>
+                        <td className="py-2 px-4 truncate max-w-[200px]">{s.name}</td>
+                        <td className="py-2 px-4">
+                          <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-sage/10 text-sage">
+                            {s.chosen_method}
+                          </span>
+                        </td>
+                        <td className="py-2 px-4 text-right font-mono">{s.wape}%</td>
+                        <td className="py-2 px-4 text-right font-mono">{s.bias > 0 ? `+${s.bias}%` : `${s.bias}%`}</td>
+                        <td className="py-2 px-4 text-right font-mono">{s.mase}</td>
+                        <td className="py-2 px-4 text-center">
+                          <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                            s.is_reliable ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-300' : 'bg-amber-500/15 text-amber-600 dark:text-amber-300'
+                          }`}>
+                            {s.is_reliable ? 'Reliable' : 'Unreliable'}
+                          </span>
+                        </td>
+                      </tr>
+                    ))
                   )}
                 </tbody>
               </table>

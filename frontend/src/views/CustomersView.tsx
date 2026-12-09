@@ -32,6 +32,11 @@ interface Customer {
   state?: string;
   credit_limit?: number;
   current_balance?: number;
+  status?: string;
+  auto_created?: boolean;
+  needs_review?: boolean;
+  source?: string;
+  payment_terms?: string;
 }
 
 export const CustomersView: React.FC = () => {
@@ -41,6 +46,7 @@ export const CustomersView: React.FC = () => {
   const shouldReduceMotion = useReducedMotion();
 
   const [search, setSearch] = useState('');
+  const [needsReviewOnly, setNeedsReviewOnly] = useState(false);
   const [isAddOpen, setIsAddOpen] = useState(false);
   const [selectedCustomerForLedger, setSelectedCustomerForLedger] = useState<Customer | null>(null);
   const [addForm, setAddForm] = useState({
@@ -93,16 +99,36 @@ export const CustomersView: React.FC = () => {
     setTimeout(() => URL.revokeObjectURL(url), 10000);
   };
 
+  const needsReviewCount = useMemo(
+    () => customers.filter(c => c.needs_review || c.status === 'PENDING_REVIEW' || c.status === 'DRAFT').length,
+    [customers]
+  );
+
   const filteredCustomers = useMemo(() => {
-    if (!search.trim()) return customers;
+    let list = customers;
+    if (needsReviewOnly) {
+      list = list.filter(c => c.needs_review || c.status === 'PENDING_REVIEW' || c.status === 'DRAFT');
+    }
+    if (!search.trim()) return list;
     const q = search.toLowerCase();
-    return customers.filter(
+    return list.filter(
       c =>
         c.name.toLowerCase().includes(q) ||
         (c.city && c.city.toLowerCase().includes(q)) ||
         (c.gstin && c.gstin.toLowerCase().includes(q))
     );
-  }, [customers, search]);
+  }, [customers, search, needsReviewOnly]);
+
+  const confirmReviewMutation = useMutation({
+    mutationFn: (customerId: number) =>
+      apiFetch(`/api/customers/${customerId}/confirm-review`, { method: 'POST', body: {} }),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['/api/customers'] });
+      queryClient.invalidateQueries({ queryKey: ['activity-tickets'] });
+      triggerSuccess('Customer confirmed and activated');
+    },
+    onError: (err: any) => triggerAlert(err.message || 'Failed to confirm customer'),
+  });
 
   const addCustomerMutation = useMutation({
     mutationFn: (payload: any) =>
@@ -148,10 +174,10 @@ export const CustomersView: React.FC = () => {
             <motion.button
               whileTap={{ scale: 0.98 }}
               onClick={() => setIsAddOpen(true)}
-              className="px-4 py-2 bg-ink-light dark:bg-white text-white dark:text-ink-light rounded-pill text-xs font-semibold shadow-bento sweep-hover flex items-center gap-1.5 transition-all"
+              className="px-3 py-1.5 bg-card-light dark:bg-card-dark border border-hairline-light dark:border-hairline-dark text-muted hover:text-ink-light dark:hover:text-ink-dark rounded-pill text-[11px] font-medium flex items-center gap-1 transition-all"
             >
-              <Plus size={14} />
-              <span>Add Customer</span>
+              <Plus size={12} />
+              <span>Add manually (fallback)</span>
             </motion.button>
           )}
 
@@ -165,20 +191,33 @@ export const CustomersView: React.FC = () => {
         </div>
       </div>
 
-      {/* Search Input Bar */}
-      <div className="bg-card-light dark:bg-card-dark rounded-card p-4 shadow-bento border border-hairline-light dark:border-hairline-dark flex items-center justify-between">
-        <div className="relative flex items-center bg-canvas-light dark:bg-black/20 rounded-pill px-3 py-1.5 border border-hairline-light dark:border-hairline-dark text-xs w-72">
-          <Search size={14} className="text-muted mr-2" />
-          <input
-            type="text"
-            value={search}
-            onChange={e => setSearch(e.target.value)}
-            placeholder="Search customer, GSTIN, city…"
-            className="bg-transparent text-ink-light dark:text-ink-dark focus:outline-none w-full"
-          />
+      {/* Search Input Bar & Needs Review Filter */}
+      <div className="bg-card-light dark:bg-card-dark rounded-card p-4 shadow-bento border border-hairline-light dark:border-hairline-dark flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-2 flex-wrap">
+          <div className="relative flex items-center bg-canvas-light dark:bg-black/20 rounded-pill px-3 py-1.5 border border-hairline-light dark:border-hairline-dark text-xs w-72">
+            <Search size={14} className="text-muted mr-2" />
+            <input
+              type="text"
+              value={search}
+              onChange={e => setSearch(e.target.value)}
+              placeholder="Search customer, GSTIN, city…"
+              className="bg-transparent text-ink-light dark:text-ink-dark focus:outline-none w-full"
+            />
+          </div>
+          <button
+            type="button"
+            onClick={() => setNeedsReviewOnly(prev => !prev)}
+            className={`px-3 py-1.5 rounded-pill text-xs font-semibold border transition-colors ${
+              needsReviewOnly
+                ? 'bg-amber-500/15 text-amber-600 dark:text-amber-300 border-amber-500/40'
+                : 'bg-canvas-light dark:bg-black/20 text-muted border-hairline-light dark:border-hairline-dark hover:text-ink-light'
+            }`}
+          >
+            Needs review ({needsReviewCount})
+          </button>
         </div>
         <span className="text-xs text-muted">
-          <strong>{filteredCustomers.length}</strong> active client accounts
+          <strong>{filteredCustomers.length}</strong> client accounts
         </span>
       </div>
 
@@ -219,7 +258,19 @@ export const CustomersView: React.FC = () => {
                   return (
                     <tr key={c.id || idx} className="h-14 hover:bg-black/2 dark:hover:bg-white/2 transition-colors">
                       <td className="py-2 px-4 font-semibold text-ink-light dark:text-ink-dark">
-                        {c.name}
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <span>{c.name}</span>
+                          {c.auto_created && (
+                            <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-sage/15 text-sage">
+                              Auto-created
+                            </span>
+                          )}
+                          {(c.needs_review || c.status === 'PENDING_REVIEW' || c.status === 'DRAFT') && (
+                            <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-600 dark:text-amber-300">
+                              {c.status === 'PENDING_REVIEW' ? 'Needs review' : c.status || 'Needs review'}
+                            </span>
+                          )}
+                        </div>
                       </td>
 
                       <td className="py-2 px-4 font-mono text-[11px] text-muted">
@@ -253,13 +304,25 @@ export const CustomersView: React.FC = () => {
                       </td>
 
                       <td className="py-2 px-4 text-center">
-                        <button
-                          onClick={() => setSelectedCustomerForLedger(c)}
-                          className="px-2.5 py-1 bg-card-light dark:bg-card-dark border border-hairline-light dark:border-hairline-dark hover:bg-black/5 dark:hover:bg-white/10 rounded-pill text-[11px] font-medium text-ink-light dark:text-ink-dark flex items-center gap-1 shadow-sm transition-colors mx-auto"
-                        >
-                          <BookOpen size={12} className="text-sage" />
-                          <span>Ledger</span>
-                        </button>
+                        <div className="flex items-center justify-center gap-1.5">
+                          {canManage && (c.needs_review || c.status === 'PENDING_REVIEW' || c.status === 'DRAFT') && (
+                            <button
+                              type="button"
+                              onClick={() => confirmReviewMutation.mutate(c.id)}
+                              disabled={confirmReviewMutation.isPending}
+                              className="px-2.5 py-1 bg-emerald-600 hover:bg-emerald-500 text-white rounded-pill text-[11px] font-semibold"
+                            >
+                              Confirm
+                            </button>
+                          )}
+                          <button
+                            onClick={() => setSelectedCustomerForLedger(c)}
+                            className="px-2.5 py-1 bg-card-light dark:bg-card-dark border border-hairline-light dark:border-hairline-dark hover:bg-black/5 dark:hover:bg-white/10 rounded-pill text-[11px] font-medium text-ink-light dark:text-ink-dark flex items-center gap-1 shadow-sm transition-colors"
+                          >
+                            <BookOpen size={12} className="text-sage" />
+                            <span>Ledger</span>
+                          </button>
+                        </div>
                       </td>
                     </tr>
                   );

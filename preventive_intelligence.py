@@ -956,15 +956,99 @@ def compute_abc_xyz_classification(db: Session) -> Dict[str, Any]:
     }
 
 
+def _forecast_naive(series: List[float], horizon: int) -> Tuple[List[float], float]:
+    val = round(max(0.0, float(series[-1])), 1) if series else 0.0
+    resids = [series[i] - series[i - 1] for i in range(1, len(series))]
+    std = float(np.std(resids)) if len(resids) > 1 else 1.0
+    return [val] * horizon, std
+
+
+def _forecast_ma8(series: List[float], horizon: int) -> Tuple[List[float], float]:
+    w = min(8, len(series))
+    val = round(max(0.0, float(np.mean(series[-w:]))), 1) if w > 0 else 0.0
+    std = float(np.std(series[-w:])) if w > 1 else 1.0
+    return [val] * horizon, std
+
+
+def _forecast_ses(series: List[float], horizon: int) -> Optional[Tuple[List[float], float]]:
+    if SimpleExpSmoothing is None or len(series) < 4 or sum(series) <= 0:
+        return None
+    try:
+        ses = SimpleExpSmoothing(np.array(series, dtype=float), initialization_method="estimated").fit()
+        pred = ses.forecast(horizon)
+        resids = np.array(series, dtype=float) - ses.fittedvalues
+        std = float(np.std(resids)) if len(resids) > 1 else 1.0
+        return [round(max(0.0, float(v)), 1) for v in pred], std
+    except Exception:
+        return None
+
+
+def _forecast_holt(series: List[float], horizon: int) -> Optional[Tuple[List[float], float]]:
+    """Holt's linear trend (no seasonal claim unless >= 2 full seasons exist)."""
+    if ExponentialSmoothing is None or len(series) < 12 or sum(series) <= 0:
+        return None
+    if sum(1 for v in series if v > 0) < 6:
+        return None
+    try:
+        fit = ExponentialSmoothing(
+            np.array(series, dtype=float),
+            trend="add",
+            seasonal=None,
+            damped_trend=True,
+            initialization_method="estimated",
+        ).fit()
+        pred = fit.forecast(horizon)
+        resids = np.array(series, dtype=float) - fit.fittedvalues
+        std = float(np.std(resids)) if len(resids) > 1 else 1.0
+        return [round(max(0.0, float(v)), 1) for v in pred], std
+    except Exception:
+        return None
+
+
+def _forecast_croston_sba(series: List[float], horizon: int, alpha: float = 0.15) -> Tuple[List[float], float]:
+    """Syntetos-Boylan Approximation (Croston-SBA) for intermittent demand."""
+    non_zero = [v for v in series if v > 0]
+    if not non_zero:
+        return [0.0] * horizon, 0.0
+    z_hat = float(non_zero[0])
+    p_hat = 1.0
+    q = 1
+    for v in series:
+        if v > 0:
+            z_hat = alpha * v + (1.0 - alpha) * z_hat
+            p_hat = alpha * q + (1.0 - alpha) * p_hat
+            q = 1
+        else:
+            q += 1
+    p_hat = max(1.0, p_hat)
+    sba_val = round(max(0.0, (1.0 - alpha / 2.0) * (z_hat / p_hat)), 1)
+    std = float(np.std(series)) if len(series) > 1 else 1.0
+    return [sba_val] * horizon, std
+
+
+def _run_method(method_name: str, series: List[float], horizon: int) -> Tuple[List[float], float]:
+    if method_name == "Naive":
+        return _forecast_naive(series, horizon)
+    if method_name == "Moving Average (8w)":
+        return _forecast_ma8(series, horizon)
+    if method_name == "Simple Exponential Smoothing":
+        res = _forecast_ses(series, horizon)
+        return res if res is not None else _forecast_ma8(series, horizon)
+    if method_name == "Holt's Linear Trend":
+        res = _forecast_holt(series, horizon)
+        return res if res is not None else _forecast_ma8(series, horizon)
+    if method_name == "Croston-SBA":
+        return _forecast_croston_sba(series, horizon)
+    return _forecast_ma8(series, horizon)
+
+
 def calculate_advanced_forecast(item: Inventory, db: Session, periods_ahead: int = 8) -> Dict[str, Any]:
     """
-    Weekly demand forecast using Holt-Winters / Exponential Smoothing (statsmodels),
-    with fallback to rolling moving average.
-    Includes 8-week backtesting with honest WAPE/MAPE error metrics,
-    prediction intervals, and forecast reliability flags.
+    Per-SKU demand forecast selecting the best of Naive, Moving Average (8w),
+    Simple Exponential Smoothing, Holt's Linear Trend, and Croston-SBA on an
+    8-week validation window, then evaluating on a separate 8-week test window.
     """
     now = datetime.datetime.now()
-    # Fetch 52 weeks of historical OUT movements
     start_dt = now - datetime.timedelta(days=364)
     start_str = start_dt.strftime("%Y-%m-%d %H:%M")
 
@@ -973,6 +1057,8 @@ def calculate_advanced_forecast(item: Inventory, db: Session, periods_ahead: int
         StockMovement.type == "OUT",
         StockMovement.timestamp >= start_str
     ).order_by(StockMovement.timestamp.asc()).all()
+
+    has_synthetic = any("[DEMO SYNTHETIC]" in (m.reference or "") for m in movements)
 
     # Bucket into 52 chronological weekly intervals
     weekly_actuals = [0.0] * 52
@@ -990,118 +1076,175 @@ def calculate_advanced_forecast(item: Inventory, db: Session, periods_ahead: int
         except Exception:
             weekly_actuals[51] += float(m.quantity or 0)
 
-    # Trim leading trailing window if short history or keep last 24 weeks
-    active_weeks = 24
-    recent_actuals = weekly_actuals[-active_weeks:]
-    recent_labels = week_labels[-active_weeks:]
+    # Split 52 weeks -> 36w train, 8w validation (for method selection), 8w test (independent)
+    train_data = weekly_actuals[:-16]
+    val_actuals = weekly_actuals[-16:-8]
+    test_actuals = weekly_actuals[-8:]
+    test_labels = week_labels[-8:]
 
-    # Backtesting setup on the last 8 weeks
-    train_data = recent_actuals[:-8]
-    test_actuals = recent_actuals[-8:]
-    test_labels = recent_labels[-8:]
+    # Candidate methods (truthful names; never claim Holt-Winters without >= 2 full seasons)
+    candidates = ["Naive", "Moving Average (8w)", "Simple Exponential Smoothing", "Croston-SBA"]
+    if _forecast_holt(train_data, 8) is not None:
+        candidates.append("Holt's Linear Trend")
 
-    fitted_model_name = "ExponentialSmoothing (Holt-Winters)"
-    backtest_forecast = []
-    
-    # Attempt statsmodels SimpleExpSmoothing on train data
-    trained_successfully = False
-    if SimpleExpSmoothing is not None and len(train_data) >= 4 and sum(train_data) > 0:
-        try:
-            ses = SimpleExpSmoothing(np.array(train_data, dtype=float), initialization_method="estimated").fit()
-            pred = ses.forecast(8)
-            backtest_forecast = [round(max(0.0, float(v)), 1) for v in pred]
-            trained_successfully = True
-        except Exception:
-            trained_successfully = False
+    best_method = "Moving Average (8w)"
+    best_val_mae = float("inf")
+    for cand in candidates:
+        val_pred, _ = _run_method(cand, train_data, 8)
+        mae = sum(abs(a - f) for a, f in zip(val_actuals, val_pred)) / 8.0
+        if mae < best_val_mae:
+            best_val_mae = mae
+            best_method = cand
 
-    if not trained_successfully:
-        # Fallback to 4-week moving average
-        fitted_model_name = "Moving Average Fallback"
-        window = min(4, len(train_data))
-        ma_val = float(np.mean(train_data[-window:])) if len(train_data) > 0 else 0.0
-        backtest_forecast = [round(max(0.0, ma_val), 1)] * 8
+    # Evaluate chosen method on the separate 8-week test window (fit on train + val)
+    train_val = weekly_actuals[:-8]
+    backtest_forecast, _ = _run_method(best_method, train_val, 8)
 
-    # Calculate backtesting error: WAPE & MAPE
     sum_abs_err = sum(abs(a - f) for a, f in zip(test_actuals, backtest_forecast))
+    sum_signed_err = sum(f - a for a, f in zip(test_actuals, backtest_forecast))
     sum_actuals = sum(test_actuals)
-    
+
     if sum_actuals > 0:
         wape = round((sum_abs_err / sum_actuals) * 100.0, 1)
+        bias = round((sum_signed_err / sum_actuals) * 100.0, 1)
         mapes = [abs(a - f) / a * 100.0 for a, f in zip(test_actuals, backtest_forecast) if a > 0]
         mape = round(float(np.mean(mapes)), 1) if mapes else wape
     else:
         wape = 0.0 if sum_abs_err == 0 else 100.0
+        bias = 0.0 if sum_signed_err == 0 else 100.0
         mape = wape
 
-    accuracy_pct = max(0.0, min(100.0, round(100.0 - wape, 1)))
-    is_reliable = (wape <= 50.0 and sum_actuals > 0)
-    reliability_note = (
-        "Forecast model verified (WAPE <= 50%). Stable demand profile."
-        if is_reliable else
-        "Unreliable forecast: demand is highly volatile, sporadic, or sparse (WAPE > 50%)."
-    )
-
-    # Future Forecast for periods_ahead weeks (fit on all active weeks)
-    future_forecast = []
-    residuals_std = 1.0
-    future_model_name = fitted_model_name
-
-    if SimpleExpSmoothing is not None and sum(recent_actuals) > 0:
-        try:
-            full_ses = SimpleExpSmoothing(np.array(recent_actuals, dtype=float), initialization_method="estimated").fit()
-            f_pred = full_ses.forecast(periods_ahead)
-            future_forecast = [round(max(0.0, float(v)), 1) for v in f_pred]
-            resids = np.array(recent_actuals) - full_ses.fittedvalues
-            residuals_std = float(np.std(resids)) if len(resids) > 1 else 1.0
-            future_model_name = "ExponentialSmoothing (Holt-Winters)"
-        except Exception:
-            ma_val = float(np.mean(recent_actuals[-4:]))
-            future_forecast = [round(max(0.0, ma_val), 1)] * periods_ahead
-            residuals_std = float(np.std(recent_actuals)) if len(recent_actuals) > 1 else 1.0
-            future_model_name = "Moving Average Fallback"
+    # MASE: test MAE / in-sample 1-step naive MAE
+    test_mae = sum_abs_err / 8.0
+    naive_diffs = [abs(train_val[i] - train_val[i - 1]) for i in range(1, len(train_val))]
+    naive_scale = float(np.mean(naive_diffs)) if naive_diffs else 0.0
+    if naive_scale > 0:
+        mase = round(test_mae / naive_scale, 2)
     else:
-        ma_val = float(np.mean(recent_actuals[-4:])) if recent_actuals else 0.0
-        future_forecast = [round(max(0.0, ma_val), 1)] * periods_ahead
-        residuals_std = float(np.std(recent_actuals)) if len(recent_actuals) > 1 else 1.0
-        future_model_name = "Moving Average Fallback"
+        mase = 0.0 if test_mae == 0 else 1.0
 
-    # Future week labels & prediction intervals (95% confidence interval)
-    future_labels = []
+    non_zero_weeks = sum(1 for v in weekly_actuals if v > 0)
+    has_enough_history = non_zero_weeks >= 4
+    accuracy_pct = max(0.0, min(100.0, round(100.0 - wape, 1))) if has_enough_history else None
+    is_reliable = (has_enough_history and wape <= 50.0 and sum_actuals > 0)
+    history_status = "Verified" if has_enough_history else "Not enough history"
+    if not has_enough_history:
+        reliability_note = f"Not enough history ({non_zero_weeks} non-zero weeks; minimum 4 required)."
+    elif is_reliable:
+        reliability_note = f"Verified via {best_method} (WAPE {wape}% <= 50%, MASE {mase})."
+    else:
+        reliability_note = f"Unreliable forecast: demand is sporadic, zero-heavy, or volatile (WAPE {wape}%, MASE {mase})."
+
+    # Fit chosen method on full 52 weeks for future horizon
+    future_forecast, residuals_std = _run_method(best_method, weekly_actuals, periods_ahead)
+
     prediction_intervals = []
-    last_dt = now
     for h in range(1, periods_ahead + 1):
-        f_dt = last_dt + datetime.timedelta(days=h * 7)
-        future_labels.append(f_dt.strftime("%Y-W%U"))
-        # Standard error scales with horizon
+        f_dt = now + datetime.timedelta(days=h * 7)
         se_h = residuals_std * math.sqrt(1.0 + 0.05 * (h - 1))
         f_val = future_forecast[h - 1]
-        lower_bound = max(0.0, round(f_val - 1.96 * se_h, 1))
-        upper_bound = round(f_val + 1.96 * se_h, 1)
         prediction_intervals.append({
             "horizon": h,
             "week": f_dt.strftime("%Y-W%U"),
             "forecast": f_val,
-            "lower": lower_bound,
-            "upper": upper_bound
+            "lower": max(0.0, round(f_val - 1.96 * se_h, 1)),
+            "upper": round(f_val + 1.96 * se_h, 1),
         })
+
+    recent_actuals = weekly_actuals[-24:]
+    recent_labels = week_labels[-24:]
 
     return {
         "item_id": item.id,
         "sku": item.sku,
         "name": item.name,
-        "model": future_model_name,
+        "model": best_method,
+        "chosen_method": best_method,
+        "data_source": "synthetic demo data" if has_synthetic else "historical",
         "backtest_metrics": {
             "wape": wape,
             "mape": mape,
+            "bias": bias,
+            "mase": mase,
             "accuracy_pct": accuracy_pct,
+            "has_enough_history": has_enough_history,
+            "history_status": history_status,
             "is_reliable": is_reliable,
             "reliability_note": reliability_note,
-            "evaluation_weeks": 8
+            "evaluation_weeks": 8,
+            "validation_weeks": 8,
+            "test_actual_total": round(sum_actuals, 1),
         },
         "history": [{"week": lbl, "actual": round(act, 1)} for lbl, act in zip(recent_labels, recent_actuals)],
         "backtest": [{"week": lbl, "actual": round(act, 1), "forecast": fc}
                      for lbl, act, fc in zip(test_labels, test_actuals, backtest_forecast)],
-        "forecast": prediction_intervals
+        "forecast": prediction_intervals,
+    }
+
+
+def compute_portfolio_accuracy(db: Session) -> Dict[str, Any]:
+    """Compute portfolio-wide volume-weighted WAPE, reliable SKU count, and per-SKU summary."""
+    items = db.query(Inventory).filter(Inventory.is_active == True).all()
+    if not items:
+        return {
+            "total_skus": 0,
+            "reliable_skus": 0,
+            "portfolio_wape": 0.0,
+            "portfolio_accuracy_pct": 100.0,
+            "mean_wape": 0.0,
+            "median_wape": 0.0,
+            "has_synthetic_data": False,
+            "skus": [],
+        }
+
+    skus_out = []
+    wapes = []
+    total_abs_err = 0.0
+    total_actual_vol = 0.0
+    reliable_count = 0
+    any_synthetic = False
+
+    for it in items:
+        fc = calculate_advanced_forecast(it, db, periods_ahead=8)
+        m = fc["backtest_metrics"]
+        act_vol = float(m.get("test_actual_total", 0.0))
+        abs_err = sum(abs(b["actual"] - b["forecast"]) for b in fc["backtest"])
+        total_abs_err += abs_err
+        total_actual_vol += act_vol
+        wapes.append(m["wape"])
+        if m["is_reliable"]:
+            reliable_count += 1
+        if fc.get("data_source") == "synthetic demo data":
+            any_synthetic = True
+        skus_out.append({
+            "item_id": it.id,
+            "sku": it.sku,
+            "name": it.name,
+            "chosen_method": fc["chosen_method"],
+            "wape": m["wape"],
+            "bias": m["bias"],
+            "mase": m["mase"],
+            "accuracy_pct": m["accuracy_pct"],
+            "has_enough_history": m["has_enough_history"],
+            "history_status": m["history_status"],
+            "is_reliable": m["is_reliable"],
+            "test_actual_total": act_vol,
+            "data_source": fc["data_source"],
+        })
+
+    portfolio_wape = round((total_abs_err / total_actual_vol) * 100.0, 1) if total_actual_vol > 0 else 100.0
+    portfolio_acc = max(0.0, min(100.0, round(100.0 - portfolio_wape, 1)))
+
+    return {
+        "total_skus": len(items),
+        "reliable_skus": reliable_count,
+        "portfolio_wape": portfolio_wape,
+        "portfolio_accuracy_pct": portfolio_acc,
+        "mean_wape": round(float(np.mean(wapes)), 1),
+        "median_wape": round(float(np.median(wapes)), 1),
+        "has_synthetic_data": any_synthetic,
+        "data_source": "synthetic demo data" if any_synthetic else "historical",
+        "skus": sorted(skus_out, key=lambda x: x["test_actual_total"], reverse=True),
     }
 
 
@@ -1464,17 +1607,31 @@ def seed_twelve_month_analytics_history(db: Session) -> Dict[str, Any]:
 
     demo_user = "storekeeper"
 
-    # Generate 52 weeks of weekly movements
+    # Generate 52 weeks of weekly movements:
+    # - Fast movers (items[:12]): base_demand * seasonal_factor (higher in Mar & Sep-Oct) * slow_trend * small_noise
+    # - Sporadic slow movers (items[12:18]): intermittent demand (~30% non-zero weeks)
     for w in range(51, -1, -1):
-        week_dt = now - datetime.timedelta(days=w * 7 + random.randint(1, 5))
-        # Seasonal multiplier: sine wave with Q3/Q4 peak
-        season_mult = 1.0 + 0.35 * math.sin(2 * math.pi * (52 - w - 10) / 52) + 0.15 * math.cos(2 * math.pi * (52 - w - 28) / 52)
+        week_dt = now - datetime.timedelta(days=w * 7 + random.randint(1, 3))
+        month = week_dt.month
+        # Seasonal factor: higher in March (3) and Sep-Oct (9, 10)
+        if month == 3:
+            season_mult = 1.30
+        elif month in (9, 10):
+            season_mult = 1.38
+        elif month in (6, 7):
+            season_mult = 0.88
+        else:
+            season_mult = 1.00
+
+        # Slow upward trend over 52 weeks (~+12% over the year)
+        week_idx = 51 - w
+        slow_trend = 1.0 + 0.0023 * week_idx
 
         for it in items[:12]:
-            base_out = max(2, int((it.reorder_qty or 40) / 4.0))
-            weekly_qty = max(1, int(base_out * season_mult + random.randint(-2, 3)))
+            base_out = max(6.0, float((it.reorder_qty or 40) / 3.0))
+            noise = random.uniform(0.92, 1.08)
+            weekly_qty = max(1, int(round(base_out * season_mult * slow_trend * noise)))
 
-            # Deduct OUT movement — skip if already seeded (idempotent)
             cur_qty = max(10, it.quantity or 50)
             bal_after = max(0, cur_qty - weekly_qty)
             out_cid = f"syn-out-{w}-{it.id}"
@@ -1509,6 +1666,24 @@ def seed_twelve_month_analytics_history(db: Session) -> Dict[str, Any]:
                         reference="[DEMO SYNTHETIC] Routine OEM Replenishment Batch"
                     )
                     db.add(mov_in)
+                    created_count += 1
+
+        # Sporadic slow movers (intermittent demand)
+        for idx_s, it in enumerate(items[12:18]):
+            if (week_idx + idx_s) % 4 == 0 or random.random() < 0.22:
+                slow_qty = random.randint(1, 4)
+                out_cid = f"syn-slow-{w}-{it.id}"
+                if not db.query(StockMovement).filter(StockMovement.client_id == out_cid).first():
+                    db.add(StockMovement(
+                        item_id=it.id,
+                        timestamp=week_dt.strftime("%Y-%m-%d %H:%M:%S"),
+                        type="OUT",
+                        quantity=slow_qty,
+                        balance_after=max(0, (it.quantity or 20) - slow_qty),
+                        performed_by=demo_user,
+                        client_id=out_cid,
+                        reference="[DEMO SYNTHETIC] Sporadic Slow-Mover Issue"
+                    ))
                     created_count += 1
 
     # Injected Labeled Anomalies
@@ -1581,9 +1756,10 @@ def seed_twelve_month_analytics_history(db: Session) -> Dict[str, Any]:
     total_synthetic = db.query(StockMovement).filter(StockMovement.reference.contains("[DEMO SYNTHETIC]")).count()
     return {
         "status": "success",
+        "data_source": "synthetic demo data",
         "movements_seeded": created_count if created_count > 0 else total_synthetic,
         "newly_created": created_count,
         "anomalies_injected": anomalies_created,
         "history_weeks": 52,
-        "message": "12 months of synthetic history with seasonality and tagged anomalies seeded successfully."
+        "message": "12 months of synthetic demo data with seasonality, slow movers, and tagged anomalies seeded successfully."
     }

@@ -322,6 +322,14 @@ class Customer(Base):
     credit_days = Column(Integer, default=30)
     is_active = Column(Boolean, default=True)
     whatsapp_opt_out = Column(Boolean, default=False)
+    status = Column(String(30), default="ACTIVE")          # ACTIVE | DRAFT | PENDING_REVIEW
+    auto_created = Column(Boolean, default=False)
+    needs_review = Column(Boolean, default=False)
+    source = Column(String(40), nullable=True)            # manual | ai_chat | sales_order | quote | whatsapp | doc_scan
+    payment_terms = Column(String(60), default="Net 30")
+    confidence = Column(Float, nullable=True)
+    created_by = Column(String(80), nullable=True)
+    created_at = Column(String(40), nullable=True)
 
     # Relationships
     sales_orders = relationship("SalesOrder", back_populates="customer", cascade="all, delete-orphan")
@@ -623,6 +631,44 @@ class PilotReading(Base):
     updated_at = Column(String(30), nullable=True)
 
 
+class ActivityTicket(Base):
+    """Linked operational tickets across Storekeeper, Manager, and Admin."""
+    __tablename__ = "activity_tickets"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    ticket_no = Column(String(32), unique=True, nullable=False, index=True)
+    created_at = Column(String(40), nullable=False, index=True)
+    actor_username = Column(String(80), nullable=False, index=True)
+    actor_role = Column(String(30), nullable=False, index=True)
+    action_type = Column(String(60), nullable=False, index=True)
+    entity_type = Column(String(40), nullable=False, index=True)
+    entity_ref = Column(String(120), nullable=True, index=True)
+    summary = Column(Text, nullable=False)
+    status = Column(String(30), nullable=False, default="DONE", index=True)  # DONE | PENDING_APPROVAL | APPROVED | REJECTED
+    parent_ticket_no = Column(String(32), nullable=True, index=True)
+    approver_username = Column(String(80), nullable=True)
+    approved_at = Column(String(40), nullable=True)
+    meta_json = Column(Text, nullable=True)
+
+
+class Dataset(Base):
+    """Registry of uploaded/active datasets with snapshot backup links for rollback."""
+    __tablename__ = "datasets"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    name = Column(String(120), nullable=False)
+    uploaded_by = Column(String(80), nullable=False, default="system")
+    uploaded_at = Column(String(40), nullable=False)
+    source_files = Column(Text, nullable=True)
+    row_counts_json = Column(Text, nullable=True)
+    quality_score = Column(Float, default=100.0)
+    mode = Column(String(20), default="REPLACE")  # REPLACE | MERGE | SEED
+    status = Column(String(20), default="ACTIVE", index=True)  # ACTIVE | ARCHIVED | FAILED
+    mapping_json = Column(Text, nullable=True)
+    is_synthetic = Column(Boolean, default=False)
+    backup_filename = Column(String(200), nullable=True)
+
+
 ROLE_PERMISSIONS = {
     "admin":       ["view_all", "adjust_stock", "stock_in", "stock_out", "create_po", "approve_po", "manage_suppliers", "manage_items", "export", "configure"],
     "manager":     ["view_all", "create_po", "approve_po", "export", "view_reports"],
@@ -664,6 +710,8 @@ DEFAULT_APP_SETTINGS = {
     "tally_round_off_ledger": "Round Off",
     "tally_cash_ledger": "Cash Account",
     "tally_bank_ledger": "HDFC Bank Ltd",
+    "stock_out_approval_limit": "100",
+    "stock_out_approval_value": "0",
 }
 
 def seed_default_settings(db):
@@ -749,10 +797,26 @@ def init_db(reseed: bool = False):
             if "import_batch_id" not in sm_table_cols:
                 conn.exec_driver_sql("ALTER TABLE stock_movements ADD COLUMN import_batch_id VARCHAR")
 
-            # customers columns: whatsapp_opt_out
+            # customers columns: whatsapp_opt_out + auto-capture fields
             cust_table_cols = [r[1] for r in conn.exec_driver_sql("PRAGMA table_info(customers)").fetchall()]
             if "whatsapp_opt_out" not in cust_table_cols:
                 conn.exec_driver_sql("ALTER TABLE customers ADD COLUMN whatsapp_opt_out BOOLEAN DEFAULT 0")
+            if "status" not in cust_table_cols:
+                conn.exec_driver_sql("ALTER TABLE customers ADD COLUMN status VARCHAR(30) DEFAULT 'ACTIVE'")
+            if "auto_created" not in cust_table_cols:
+                conn.exec_driver_sql("ALTER TABLE customers ADD COLUMN auto_created BOOLEAN DEFAULT 0")
+            if "needs_review" not in cust_table_cols:
+                conn.exec_driver_sql("ALTER TABLE customers ADD COLUMN needs_review BOOLEAN DEFAULT 0")
+            if "source" not in cust_table_cols:
+                conn.exec_driver_sql("ALTER TABLE customers ADD COLUMN source VARCHAR(40)")
+            if "payment_terms" not in cust_table_cols:
+                conn.exec_driver_sql("ALTER TABLE customers ADD COLUMN payment_terms VARCHAR(60) DEFAULT 'Net 30'")
+            if "confidence" not in cust_table_cols:
+                conn.exec_driver_sql("ALTER TABLE customers ADD COLUMN confidence FLOAT")
+            if "created_by" not in cust_table_cols:
+                conn.exec_driver_sql("ALTER TABLE customers ADD COLUMN created_by VARCHAR(80)")
+            if "created_at" not in cust_table_cols:
+                conn.exec_driver_sql("ALTER TABLE customers ADD COLUMN created_at VARCHAR(40)")
 
             # outbox columns: channel, sender, recipient_phone, template_lang, ref_type, ref_id
             outbox_cols = [r[1] for r in conn.exec_driver_sql("PRAGMA table_info(outbox)").fetchall()]
@@ -804,6 +868,27 @@ def init_db(reseed: bool = False):
                 item.supplier_id = None
         db.commit()
         seed_default_settings(db)
+        if db.query(Dataset).count() == 0:
+            import json as _json
+            db.add(Dataset(
+                name="Anishka Demo Welding Catalog",
+                uploaded_by="system",
+                uploaded_at=datetime.datetime.now().isoformat(timespec="seconds"),
+                source_files=_json.dumps(["seed_data.py"]),
+                row_counts_json=_json.dumps({
+                    "items": db.query(Inventory).filter(Inventory.is_active == True).count(),
+                    "suppliers": db.query(Vendor).count(),
+                    "customers": db.query(Customer).count(),
+                    "movements": db.query(StockMovement).count(),
+                    "purchase_orders": db.query(Procurement).count(),
+                }),
+                quality_score=100.0,
+                mode="SEED",
+                status="ACTIVE",
+                mapping_json=_json.dumps({}),
+                is_synthetic=True,
+            ))
+            db.commit()
         try:
             from business_impact import seed_default_pilot_kpis
             seed_default_pilot_kpis(db)

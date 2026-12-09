@@ -22,6 +22,7 @@ import { apiFetch, downloadFile } from '../api/client';
 import { useAuth } from '../context/AuthContext';
 import { useOrb } from '../context/OrbContext';
 import { Skeleton } from '../components/Skeleton';
+import { InfoPopover } from '../components/InfoPopover';
 
 export const SalesView: React.FC = () => {
   const { user } = useAuth();
@@ -61,10 +62,13 @@ export const SalesView: React.FC = () => {
   >([]);
   const [selectedItemToAdd, setSelectedItemToAdd] = useState<string>('');
 
+  const isStorekeeper = user?.role === 'storekeeper';
+
   // Fetch Customers for quote creation
   const { data: rawCustomers } = useQuery({
     queryKey: ['/api/customers'],
     queryFn: () => apiFetch('/api/customers'),
+    enabled: !isStorekeeper,
     staleTime: 60000,
   });
   const customers = Array.isArray(rawCustomers) ? rawCustomers : [];
@@ -88,6 +92,7 @@ export const SalesView: React.FC = () => {
   const { data: rawInvoices, isLoading: invoicesLoading, refetch: refetchInvoices } = useQuery({
     queryKey: ['/api/invoices'],
     queryFn: () => apiFetch('/api/invoices'),
+    enabled: !isStorekeeper,
     staleTime: 30000,
   });
 
@@ -95,6 +100,7 @@ export const SalesView: React.FC = () => {
   const { data: rawOpps, isLoading: oppsLoading, refetch: refetchOpps } = useQuery({
     queryKey: ['/api/sales/opportunities'],
     queryFn: () => apiFetch('/api/sales/opportunities'),
+    enabled: !isStorekeeper,
     staleTime: 60000,
   });
 
@@ -323,30 +329,34 @@ export const SalesView: React.FC = () => {
                 : 'bg-black/5 dark:bg-white/10 text-muted hover:text-ink-light'
             }`}
           >
-            Sales Orders & Quotes ({orders.length})
+            {isStorekeeper ? `Dispatches (${orders.length})` : `Sales Orders & Quotes (${orders.length})`}
           </button>
 
-          <button
-            onClick={() => setActiveSubTab('invoices')}
-            className={`px-4 py-2 rounded-pill text-xs font-semibold transition-all ${
-              activeSubTab === 'invoices'
-                ? 'bg-ink-light dark:bg-white text-white dark:text-ink-light shadow-sm'
-                : 'bg-black/5 dark:bg-white/10 text-muted hover:text-ink-light'
-            }`}
-          >
-            Tax Invoices & Receivables ({invoices.length})
-          </button>
+          {!isStorekeeper && (
+            <button
+              onClick={() => setActiveSubTab('invoices')}
+              className={`px-4 py-2 rounded-pill text-xs font-semibold transition-all ${
+                activeSubTab === 'invoices'
+                  ? 'bg-ink-light dark:bg-white text-white dark:text-ink-light shadow-sm'
+                  : 'bg-black/5 dark:bg-white/10 text-muted hover:text-ink-light'
+              }`}
+            >
+              Tax Invoices & Receivables ({invoices.length})
+            </button>
+          )}
 
-          <button
-            onClick={() => setActiveSubTab('opportunities')}
-            className={`px-4 py-2 rounded-pill text-xs font-semibold transition-all ${
-              activeSubTab === 'opportunities'
-                ? 'bg-ink-light dark:bg-white text-white dark:text-ink-light shadow-sm'
-                : 'bg-black/5 dark:bg-white/10 text-muted hover:text-ink-light'
-            }`}
-          >
-            Opportunity Pipeline ({displayOpportunities.length})
-          </button>
+          {!isStorekeeper && (
+            <button
+              onClick={() => setActiveSubTab('opportunities')}
+              className={`px-4 py-2 rounded-pill text-xs font-semibold transition-all ${
+                activeSubTab === 'opportunities'
+                  ? 'bg-ink-light dark:bg-white text-white dark:text-ink-light shadow-sm'
+                  : 'bg-black/5 dark:bg-white/10 text-muted hover:text-ink-light'
+              }`}
+            >
+              Opportunity Pipeline ({displayOpportunities.length})
+            </button>
+          )}
         </div>
 
         <div className="relative flex items-center bg-canvas-light dark:bg-black/20 rounded-pill px-3 py-1.5 border border-hairline-light dark:border-hairline-dark text-xs w-60">
@@ -373,7 +383,7 @@ export const SalesView: React.FC = () => {
                   <th className="py-3.5 px-4">Order / Quote #</th>
                   <th className="py-3.5 px-4">Client Name</th>
                   <th className="py-3.5 px-4">Date</th>
-                  <th className="py-3.5 px-4 text-right">Grand Total</th>
+                  {!isStorekeeper && <th className="py-3.5 px-4 text-right">Grand Total <InfoPopover termKey="gst" /></th>}
                   <th className="py-3.5 px-4 text-center">Status</th>
                   <th className="py-3.5 px-4 text-center">Workflow Actions</th>
                 </tr>
@@ -407,9 +417,11 @@ export const SalesView: React.FC = () => {
                         <td className="py-2 px-4 font-mono text-muted text-[11px]">
                           {so.created_at ? so.created_at.slice(0, 10) : '—'}
                         </td>
-                        <td className="py-2 px-4 text-right font-mono font-bold text-ink-light dark:text-ink-dark">
-                          ₹{(so.total_amount || so.grand_total || 0).toLocaleString('en-IN')}
-                        </td>
+                        {!isStorekeeper && (
+                          <td className="py-2 px-4 text-right font-mono font-bold text-ink-light dark:text-ink-dark">
+                            ₹{(so.total_amount || so.grand_total || 0).toLocaleString('en-IN')}
+                          </td>
+                        )}
                         <td className="py-2 px-4 text-center">
                           {st === 'QUOTE' && (
                             <span className="px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-warning/10 text-warning">

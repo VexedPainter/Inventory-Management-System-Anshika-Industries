@@ -1,7 +1,9 @@
 import React, { useState, useRef, useEffect } from 'react';
+import { useQuery } from '@tanstack/react-query';
 import { motion, AnimatePresence, useReducedMotion } from 'framer-motion';
-import { Search, Bell, Moon, Sun, ArrowRight, CornerDownLeft } from 'lucide-react';
+import { Search, Bell, Moon, Sun, CornerDownLeft, Ticket, Database } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
+import { apiFetch } from '../api/client';
 import { NotificationPanel } from './NotificationPanel';
 
 interface TopBarProps {
@@ -9,6 +11,7 @@ interface TopBarProps {
   onNavigateTab?: (tab: any) => void;
   onAskAni?: (query: string) => void;
   onNotificationsClick?: () => void;
+  onOpenTicket?: (ticketNo: string) => void;
 }
 
 const TAB_TITLES: Record<string, { title: (name: string) => string; subtitle: string }> = {
@@ -64,6 +67,14 @@ const TAB_TITLES: Record<string, { title: (name: string) => string; subtitle: st
     title: () => 'Business Impact',
     subtitle: 'Pilot performance metrics, ROI calculator, and commercial terms',
   },
+  'help-glossary': {
+    title: () => 'Help & Glossary',
+    subtitle: 'Definitions, formulas, data sources, and how the system works',
+  },
+  datasets: {
+    title: () => 'Dataset Overview',
+    subtitle: 'Active dataset lineage, record counts, quality score, and module basis',
+  },
   'dev-motion': {
     title: () => 'Motion System Gallery',
     subtitle: 'Interactive testbed for framer-motion transitions, springs, and shimmers',
@@ -91,14 +102,25 @@ export const TopBar: React.FC<TopBarProps> = ({
   onNavigateTab,
   onAskAni,
   onNotificationsClick,
+  onOpenTicket,
 }) => {
   const { user, theme, toggleTheme } = useAuth();
   const shouldReduceMotion = useReducedMotion();
   const [searchVal, setSearchVal] = useState('');
+  const [ticketQuery, setTicketQuery] = useState('');
   const [isFocused, setIsFocused] = useState(false);
   const [isNotificationsOpen, setIsNotificationsOpen] = useState(false);
   const [unreadCount, setUnreadCount] = useState<number>(0);
   const inputRef = useRef<HTMLInputElement>(null);
+
+  const { data: dsOverview } = useQuery<any>({
+    queryKey: ['dataset-overview'],
+    queryFn: () => apiFetch('/api/datasets/overview'),
+    enabled: Boolean(user),
+    staleTime: 30000,
+  });
+  const activeDs = dsOverview?.active_dataset;
+  const dsItemCount = dsOverview?.counts?.items ?? activeDs?.row_counts?.items ?? 0;
 
   // Handle Ctrl+K to focus search input
   useEffect(() => {
@@ -152,19 +174,66 @@ export const TopBar: React.FC<TopBarProps> = ({
     }
   };
 
-  // Extract first name
+  const handleTicketSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const tNo = ticketQuery.trim().toUpperCase();
+    if (!tNo) return;
+    if (onOpenTicket) {
+      onOpenTicket(tNo);
+      setTicketQuery('');
+    }
+  };
+
+  // Extract first name and role-specific desk greeting
   const rawName = user?.full_name || user?.username || 'Operator';
   const firstName = rawName.split(' ')[0];
+  const role = user?.role || 'storekeeper';
 
-  const info = TAB_TITLES[activeTab] || {
-    title: (n: string) => `Hey, ${n}!`,
-    subtitle: "Here's what is happening in your warehouse today",
-  };
+  const deskConfig =
+    role === 'admin'
+      ? { title: 'Control Room', subtitle: `Hey ${firstName} — company-wide activity, approvals, security & system health` }
+      : role === 'manager'
+      ? { title: 'Operations Desk', subtitle: `Hey ${firstName} — approvals queue, live storekeeper feed & pipeline` }
+      : { title: 'Warehouse Desk', subtitle: `Hey ${firstName} — today's receipts, dispatches & cycle counts` };
+
+  const info =
+    activeTab === 'dashboard'
+      ? { title: () => deskConfig.title, subtitle: deskConfig.subtitle }
+      : TAB_TITLES[activeTab] || {
+          title: () => deskConfig.title,
+          subtitle: deskConfig.subtitle,
+        };
+
+  const roleBadgeCls =
+    role === 'admin'
+      ? 'bg-violet-500/15 text-violet-600 dark:text-violet-300 border-violet-500/30'
+      : role === 'manager'
+      ? 'bg-amber-500/15 text-amber-600 dark:text-amber-300 border-amber-500/30'
+      : 'bg-sky-500/15 text-sky-600 dark:text-sky-300 border-sky-500/30';
 
   return (
     <header className="flex flex-col md:flex-row md:items-center justify-between gap-4 mb-6">
       {/* Left: Greeting & subtitle with blur route-change motion */}
       <div className="min-h-[52px] flex flex-col justify-center">
+        {activeDs?.name && (
+          <button
+            type="button"
+            onClick={() => onNavigateTab && onNavigateTab('datasets')}
+            className="mb-1.5 inline-flex items-center gap-1.5 self-start px-2.5 py-0.5 rounded-full bg-sage/10 hover:bg-sage/20 border border-sage/25 text-[11px] text-ink-light dark:text-ink-dark transition-colors"
+            title="Open Dataset Overview"
+          >
+            <Database className="w-3 h-3 text-sage" />
+            <span>
+              Dataset: <strong>{activeDs.name}</strong> - {dsItemCount} items - uploaded{' '}
+              {activeDs.uploaded_at ? String(activeDs.uploaded_at).slice(0, 10) : 'today'}
+            </span>
+            {activeDs.is_synthetic && (
+              <span className="px-1.5 py-0.2 rounded-full bg-amber-500/20 text-amber-700 dark:text-amber-300 font-semibold text-[10px]">
+                Demo data
+              </span>
+            )}
+          </button>
+        )}
         <AnimatePresence mode="wait">
           <motion.div
             key={activeTab}
@@ -183,14 +252,40 @@ export const TopBar: React.FC<TopBarProps> = ({
         </AnimatePresence>
       </div>
 
-      {/* Right: Pill search & utility buttons */}
-      <div className="flex items-center gap-3">
+      {/* Right: Ticket lookup, search & utility buttons */}
+      <div className="flex flex-wrap items-center gap-2.5">
+        {/* Paste ticket ID lookup */}
+        <form
+          onSubmit={handleTicketSubmit}
+          className="relative flex items-center bg-card-light dark:bg-card-dark rounded-pill pl-3 pr-1.5 py-1.5 shadow-bento border border-hairline-light dark:border-hairline-dark w-44 sm:w-52"
+          role="search"
+          aria-label="Ticket lookup"
+        >
+          <Ticket size={14} className="text-sage mr-1.5 shrink-0" />
+          <input
+            type="text"
+            value={ticketQuery}
+            onChange={e => setTicketQuery(e.target.value)}
+            placeholder="Paste ticket ID…"
+            aria-label="Paste ticket ID"
+            className="text-xs font-mono bg-transparent text-ink-light dark:text-ink-dark outline-none flex-1 placeholder:text-muted placeholder:font-sans min-w-0"
+          />
+          {ticketQuery && (
+            <button
+              type="submit"
+              className="px-2 py-0.5 rounded-full bg-sage text-white text-[10px] font-semibold shrink-0"
+            >
+              Open
+            </button>
+          )}
+        </form>
+
         {/* Search pill with Ctrl+K navigation + Ask Ani routing */}
         <form
           onSubmit={handleSearchSubmit}
           className={`relative flex items-center bg-card-light dark:bg-card-dark rounded-pill pl-4 pr-1.5 py-1.5 shadow-bento border ${
             isFocused ? 'border-sage ring-2 ring-sage/25' : 'border-hairline-light dark:border-hairline-dark'
-          } group transition-all w-64 sm:w-72 md:w-80`}
+          } group transition-all w-52 sm:w-64`}
           role="search"
         >
           <Search size={16} className="text-muted group-hover:text-ink-light dark:group-hover:text-ink-dark mr-2 shrink-0 transition-colors" />
@@ -278,6 +373,17 @@ export const TopBar: React.FC<TopBarProps> = ({
             <Moon size={17} className="text-ink-light transition-transform hover:-rotate-12" />
           )}
         </motion.button>
+
+        {/* Profile card with role badge */}
+        <div
+          className="hidden sm:flex items-center gap-2 bg-card-light dark:bg-card-dark rounded-pill px-3 py-1.5 shadow-bento border border-hairline-light dark:border-hairline-dark"
+          data-testid="profile-role-card"
+        >
+          <span className="text-xs font-semibold text-ink-light dark:text-ink-dark">{firstName}</span>
+          <span className={`text-[10px] font-bold uppercase px-2 py-0.5 rounded-full border ${roleBadgeCls}`}>
+            {role}
+          </span>
+        </div>
       </div>
     </header>
   );

@@ -54,7 +54,19 @@ from database import (
     StockMovement, POItem, AuditLog,
     UserRole, ROLE_PERMISSIONS, AppSetting, AutomationRun, Outbox, seed_default_settings,
     Customer, SalesOrder, SalesOrderItem, Invoice, Payment,
-    DocExtraction, CycleCount, CycleCountItem
+    DocExtraction, CycleCount, CycleCountItem, ActivityTicket, Dataset
+)
+from dataset_manager import (
+    generate_dataset_template, dry_run_dataset, skipped_rows_to_csv,
+    apply_dataset, get_dataset_overview, get_recompute_job_status,
+    restore_previous_dataset, dataset_to_dict,
+)
+from activity_tickets import (
+    create_activity_ticket, ticket_to_dict, find_parent_ticket_no,
+    get_ticket_chain, broadcast_ticket_event
+)
+from customer_capture import (
+    auto_capture_customer, validate_and_dedupe_customer, validate_gstin
 )
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from pdf_generator import (
@@ -78,7 +90,7 @@ from preventive_intelligence import (
     compute_abc_xyz_classification, calculate_advanced_forecast,
     compute_safety_stock_rop, compute_what_if_simulation,
     compute_business_kpis, detect_robust_z_anomalies,
-    seed_twelve_month_analytics_history
+    seed_twelve_month_analytics_history, compute_portfolio_accuracy
 )
 from sales_opportunities import (
     clean_whatsapp_phone,
@@ -389,7 +401,13 @@ class SalesOrderItemInput(BaseModel):
     discount_pct: Optional[float] = 0.0
 
 class SalesOrderCreateRequest(BaseModel):
-    customer_id: int
+    customer_id: Optional[int] = None
+    customer_name: Optional[str] = None
+    customer_gstin: Optional[str] = None
+    customer_phone: Optional[str] = None
+    customer_city: Optional[str] = None
+    customer_state: Optional[str] = None
+    customer_contact: Optional[str] = None
     items: list[SalesOrderItemInput]
     status: Optional[str] = None
     is_quote: Optional[bool] = None
@@ -609,6 +627,9 @@ class AutomationSettingsUpdate(BaseModel):
     overdue_alerts_enabled: Optional[bool] = None
     email_on_approval: Optional[bool] = None
     digest_time: Optional[str] = None
+    critical_ratio_pct: Optional[int] = None
+    dead_stock_days: Optional[int] = None
+    stock_out_approval_limit: Optional[int] = None
 
 def get_setting_val(db: Session, key: str, default: str = "") -> str:
     s = db.query(AppSetting).filter(AppSetting.key == key).first()
@@ -625,7 +646,10 @@ def get_automation_settings_dict(db: Session) -> dict:
         "auto_approve_min_supplier_rating": float(get_setting_val(db, "auto_approve_min_supplier_rating", "4.0") or "4.0"),
         "overdue_alerts_enabled": get_setting_val(db, "overdue_alerts_enabled", "true").lower() in ("true", "1", "yes"),
         "email_on_approval": get_setting_val(db, "email_on_approval", "true").lower() in ("true", "1", "yes"),
-        "digest_time": get_setting_val(db, "digest_time", "08:00")
+        "digest_time": get_setting_val(db, "digest_time", "08:00"),
+        "critical_ratio_pct": int(get_setting_val(db, "critical_ratio_pct", "50") or "50"),
+        "dead_stock_days": int(get_setting_val(db, "dead_stock_days", "60") or "60"),
+        "stock_out_approval_limit": int(get_setting_val(db, "stock_out_approval_limit", "100") or "100"),
     }
 
 async def trigger_replenishment_events(item_ids, db: Session, user: str = "system"):
@@ -1358,15 +1382,36 @@ def _compute_stats(db: Session) -> dict:
 
 # ─── Dashboard Stats & Chart Endpoints ───────────────────────────────
 
+def _strip_financials_for_storekeeper(stats: dict) -> dict:
+    """Remove revenue, valuation, margin, and receivables fields for storekeeper role."""
+    s = dict(stats)
+    for k in (
+        "total_valuation", "dead_stock_value", "pending_po_value",
+        "sales_funnel", "receivables_ageing", "monthly_revenue",
+        "total_receivables", "overdue_receivables", "gross_margin",
+    ):
+        s.pop(k, None)
+    return s
+
 @app.get("/api/stats")
-async def get_stats(db: Session = Depends(get_db)):
+async def get_stats(
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
     """Return summary metrics for the executive command center."""
-    return _compute_stats(db)
+    stats = _compute_stats(db)
+    if current_user.get("role") == "storekeeper":
+        return _strip_financials_for_storekeeper(stats)
+    return stats
 
 @app.get("/api/dashboard")
-async def get_dashboard_summary(db: Session = Depends(get_db)):
+async def get_dashboard_summary(
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
     """Comprehensive executive command center payload: metrics, 30-day trend, top 10 fast movers, status distribution."""
     stats = _compute_stats(db)
+    is_sk = current_user.get("role") == "storekeeper"
 
     # 30-day trend
     now = datetime.datetime.now()
@@ -1415,6 +1460,17 @@ async def get_dashboard_summary(db: Session = Depends(get_db)):
                     "current_stock": it.quantity
                 })
 
+    if is_sk:
+        return {
+            "stats": _strip_financials_for_storekeeper(stats),
+            "total_skus": stats["total_skus"],
+            "counts": stats["status_distribution"],
+            "pending_po_count": stats["pending_po_count"],
+            "status_distribution": stats["status_distribution"],
+            "trend_30d": trend_30d,
+            "fast_movers": fast_movers,
+        }
+
     return {
         "stats": stats,
         "sales_funnel": stats.get("sales_funnel", {}),
@@ -1431,7 +1487,11 @@ async def get_dashboard_summary(db: Session = Depends(get_db)):
     }
 
 @app.get("/api/forecast/{item_id}")
-async def get_item_forecast(item_id: str, db: Session = Depends(get_db)):
+async def get_item_forecast(
+    item_id: str,
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(require_roles(["admin", "manager"])),
+):
     """Explainable 30-day forecast: daily run-rate, days remaining, suggested reorder date & quantity."""
     item = None
     if item_id.isdigit():
@@ -1451,12 +1511,12 @@ async def get_item_forecast(item_id: str, db: Session = Depends(get_db)):
 
 # ─── Advanced Analytics & Demand Intelligence Endpoints ───────────────
 
-@app.get("/api/analytics/abc-xyz")
+@app.get("/api/analytics/abc-xyz", dependencies=[Depends(require_roles(["admin", "manager"]))])
 async def get_analytics_abc_xyz(db: Session = Depends(get_db)):
     """Return ABC-XYZ classification matrix, Pareto distribution, and per-item metrics."""
     return compute_abc_xyz_classification(db)
 
-@app.get("/api/analytics/forecast/{item_id}")
+@app.get("/api/analytics/forecast/{item_id}", dependencies=[Depends(require_roles(["admin", "manager"]))])
 async def get_analytics_advanced_forecast(item_id: str, periods_ahead: int = 8, db: Session = Depends(get_db)):
     """Return weekly forecast with Exponential Smoothing, prediction intervals, and 8-week backtest WAPE."""
     item = None
@@ -1468,7 +1528,7 @@ async def get_analytics_advanced_forecast(item_id: str, periods_ahead: int = 8, 
         raise HTTPException(status_code=404, detail="Item not found.")
     return calculate_advanced_forecast(item, db, periods_ahead=periods_ahead)
 
-@app.post("/api/analytics/what-if")
+@app.post("/api/analytics/what-if", dependencies=[Depends(require_roles(["admin", "manager"]))])
 async def run_analytics_what_if(req: WhatIfRequest, db: Session = Depends(get_db)):
     """Run interactive what-if simulation for lead-time delays and demand surges."""
     item = None
@@ -1489,12 +1549,12 @@ async def run_analytics_what_if(req: WhatIfRequest, db: Session = Depends(get_db
         demand_increase_pct=req.demand_increase_pct
     )
 
-@app.get("/api/analytics/kpis")
+@app.get("/api/analytics/kpis", dependencies=[Depends(require_roles(["admin", "manager"]))])
 async def get_analytics_kpis(db: Session = Depends(get_db)):
     """Return enterprise business KPIs: turnover, DIO, working capital, 30d stockouts, fill rate."""
     return compute_business_kpis(db)
 
-@app.get("/api/analytics/safety-stock/{item_id}")
+@app.get("/api/analytics/safety-stock/{item_id}", dependencies=[Depends(require_roles(["admin", "manager"]))])
 async def get_analytics_safety_stock(item_id: str, service_level: Optional[str] = None, db: Session = Depends(get_db)):
     """Return statistical safety stock and reorder point with service level and formula breakdown."""
     item = None
@@ -1506,10 +1566,15 @@ async def get_analytics_safety_stock(item_id: str, service_level: Optional[str] 
         raise HTTPException(status_code=404, detail="Item not found.")
     return compute_safety_stock_rop(item, db, service_level=service_level)
 
-@app.get("/api/analytics/anomalies")
+@app.get("/api/analytics/anomalies", dependencies=[Depends(require_roles(["admin", "manager"]))])
 async def get_analytics_anomalies(threshold: float = 3.0, db: Session = Depends(get_db)):
     """Return statistical movement anomalies based on modified robust z-score (Median/MAD)."""
     return detect_robust_z_anomalies(db, threshold=threshold)
+
+@app.get("/api/analytics/portfolio-accuracy", dependencies=[Depends(require_roles(["admin", "manager"]))])
+async def get_analytics_portfolio_accuracy(db: Session = Depends(get_db)):
+    """Return portfolio-wide volume-weighted WAPE, reliable SKU count, and per-SKU chosen method."""
+    return compute_portfolio_accuracy(db)
 
 @app.post("/api/analytics/seed-demo-history")
 async def seed_analytics_demo_history(
@@ -1521,7 +1586,7 @@ async def seed_analytics_demo_history(
         raise HTTPException(status_code=403, detail="Admin or Manager privileges required to seed demo data.")
     return seed_twelve_month_analytics_history(db)
 
-@app.get("/api/settings/service-level")
+@app.get("/api/settings/service-level", dependencies=[Depends(require_roles(["admin"]))])
 async def get_service_level_setting(db: Session = Depends(get_db)):
     """Get current inventory service level configuration."""
     sl = db.query(AppSetting).filter(AppSetting.key == "service_level").first()
@@ -1540,8 +1605,8 @@ async def set_service_level_setting(
     current_user: dict = Depends(get_current_user)
 ):
     """Update service level configuration."""
-    if current_user.get("role") not in ("admin", "manager"):
-        raise HTTPException(status_code=403, detail="Admin or Manager privileges required to update settings.")
+    if current_user.get("role") not in ("admin",):
+        raise HTTPException(status_code=403, detail="Admin privileges required to update settings.")
     
     now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     sl = db.query(AppSetting).filter(AppSetting.key == "service_level").first()
@@ -1567,7 +1632,10 @@ async def set_service_level_setting(
     return {"status": "success", "service_level": req.service_level, "safety_stock_method": req.safety_stock_method or "service_level"}
 
 @app.get("/api/charts/category-distribution")
-async def get_category_distribution(db: Session = Depends(get_db)):
+async def get_category_distribution(
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
     """Distribution of inventory valuation by welding category."""
     items = db.query(Inventory).all()
     dist = defaultdict(float)
@@ -1576,12 +1644,14 @@ async def get_category_distribution(db: Session = Depends(get_db)):
         val = item.quantity * item.unit_price
         dist[item.category] += val
         count_dist[item.category] += 1
+    if current_user.get("role") == "storekeeper":
+        return {"counts": dict(count_dist)}
     return {
         "valuation": {k: round(v, 2) for k, v in dist.items()},
         "counts": dict(count_dist)
     }
 
-@app.get("/api/charts/stock-status")
+@app.get("/api/charts/stock-status", dependencies=[Depends(get_current_user)])
 async def get_stock_status(db: Session = Depends(get_db)):
     """Categorization of items into In-Stock, Low-Stock, and Out-of-Stock."""
     items = db.query(Inventory).all()
@@ -1603,7 +1673,7 @@ async def get_stock_status(db: Session = Depends(get_db)):
         "out_of_stock": out_of_stock
     }
 
-@app.get("/api/charts/movement-trend")
+@app.get("/api/charts/movement-trend", dependencies=[Depends(get_current_user)])
 async def get_movement_trend(db: Session = Depends(get_db)):
     """Recent stock movement velocity (Inward vs Outward)."""
     movements = db.query(StockMovement).order_by(StockMovement.id.desc()).limit(30).all()
@@ -1626,7 +1696,8 @@ async def get_inventory(
     sort: Optional[str] = None,
     page: Optional[int] = None,
     limit: int = 50,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(get_current_user),
 ):
     """Return inventory items with search, category/status filter, sort, and pagination."""
     q = db.query(Inventory).filter(Inventory.is_active == True)
@@ -1663,22 +1734,27 @@ async def get_inventory(
         target_status = status.upper()
         items = [i for i in items if status_map.get(i.id) == target_status]
 
+    is_sk = current_user.get("role") == "storekeeper"
+
     def _serialize(i):
         s = status_map.get(i.id, "OK")
-        return {
+        row = {
             "id": i.id, "sku": i.sku, "name": i.name, "category": i.category,
             "unit": i.unit or "pcs", "compatible_with": i.compatible_with or "Standard",
             "location": i.location or "Central Store", "quantity": i.quantity,
             "reorder_level": i.reorder_level, "reorder_qty": i.reorder_qty or 50,
-            "unit_cost": i.unit_cost or 0.0,
-            "selling_price": i.selling_price or i.unit_price or 0.0,
-            "unit_price": i.unit_price or 0.0, "supplier_id": i.supplier_id,
+            "supplier_id": i.supplier_id,
             "reserved_qty": getattr(i, "reserved_qty", 0) or 0,
             "available_quantity": max(0, (i.quantity or 0) - (getattr(i, "reserved_qty", 0) or 0)),
             "hsn_code": getattr(i, "hsn_code", "8466") or "8466",
             "gst_rate": getattr(i, "gst_rate", 18.0) or 18.0,
             "last_updated": i.last_updated, "is_active": i.is_active, "status": s,
         }
+        if not is_sk:
+            row["unit_cost"] = i.unit_cost or 0.0
+            row["selling_price"] = i.selling_price or i.unit_price or 0.0
+            row["unit_price"] = i.unit_price or 0.0
+        return row
 
     if page is not None:
         total = len(items)
@@ -1774,6 +1850,20 @@ async def adjust_stock(
                 "current_quantity": item.quantity,
                 "movement_id": existing.movement_id
             }
+        existing_ticket = db.query(ActivityTicket).filter(
+            ActivityTicket.action_type == "STOCK_ADJUST",
+            ActivityTicket.entity_ref == item.sku,
+            ActivityTicket.meta_json.like(f'%"client_id": "{adj.client_id}"%'),
+        ).first()
+        if existing_ticket:
+            return {
+                "status": "idempotent_replay",
+                "message": "Stock adjustment already queued for approval.",
+                "sku": item.sku,
+                "previous_quantity": item.quantity,
+                "current_quantity": item.quantity,
+                "ticket_no": existing_ticket.ticket_no,
+            }
 
     if not adj.reason or not adj.reason.strip():
         raise HTTPException(status_code=400, detail="Reason is required for stock adjustments.")
@@ -1781,6 +1871,45 @@ async def adjust_stock(
     new_qty = item.quantity + adj.quantity_change
     if new_qty < 0:
         raise HTTPException(status_code=400, detail="Stock quantity cannot be negative.")
+
+    if current_user.get("role") == "storekeeper":
+        ticket = create_activity_ticket(
+            db,
+            actor_username=current_user["username"],
+            actor_role="storekeeper",
+            action_type="STOCK_ADJUST",
+            entity_type="ITEM",
+            entity_ref=item.sku,
+            summary=f"{current_user['username']} requested adjust ({adj.quantity_change:+d}) for {item.sku}: {adj.reason}",
+            status="PENDING_APPROVAL",
+            meta={
+                "item_id": item.id,
+                "sku": item.sku,
+                "quantity_change": adj.quantity_change,
+                "reason": adj.reason,
+                "destination": adj.destination or "Central Store",
+                "reference": adj.reference or "Manual Adjustment",
+                "client_id": adj.client_id,
+            },
+        )
+        db.add(AuditLog(
+            timestamp=datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            action="STOCK_ADJUST_REQUESTED",
+            user=current_user["username"],
+            target_id=item.sku,
+            details=f"Requested stock adjustment ({adj.quantity_change:+d}) for {item.sku}. Ticket: {ticket.ticket_no}. Reason: {adj.reason}"
+        ))
+        db.commit()
+        db.refresh(ticket)
+        await broadcast_ticket_event(manager, "created", ticket)
+        return {
+            "status": "pending_approval",
+            "ticket_no": ticket.ticket_no,
+            "sku": item.sku,
+            "previous_quantity": item.quantity,
+            "current_quantity": item.quantity,
+            "message": f"Adjustment submitted for manager approval ({ticket.ticket_no}).",
+        }
 
     prev_qty = item.quantity
     item.quantity = new_qty
@@ -1810,7 +1939,20 @@ async def adjust_stock(
         target_id=item.sku,
         details=f"Stock for {item.sku} changed from {prev_qty} to {new_qty}. Reason: {adj.reason}"
     ))
+    ticket = create_activity_ticket(
+        db,
+        actor_username=current_user["username"],
+        actor_role=current_user.get("role", "manager"),
+        action_type="STOCK_ADJUST",
+        entity_type="ITEM",
+        entity_ref=item.sku,
+        summary=f"{current_user['username']} adjusted {item.sku} ({adj.quantity_change:+d}) -> {new_qty}",
+        status="DONE",
+        meta={"item_id": item.id, "sku": item.sku, "quantity_change": adj.quantity_change, "reason": adj.reason},
+    )
     db.commit()
+    db.refresh(ticket)
+    await broadcast_ticket_event(manager, "created", ticket)
 
     # Requirement C: Event trigger after stock adjust
     await trigger_replenishment_events([item.id], db, user=current_user["username"])
@@ -1827,9 +1969,9 @@ async def adjust_stock(
     stats = _compute_stats(db)
     await manager.broadcast({"type": "stats_update", "data": stats})
 
-    return {"status": "success", "sku": item.sku, "previous_quantity": prev_qty, "current_quantity": new_qty}
+    return {"status": "success", "ticket_no": ticket.ticket_no, "sku": item.sku, "previous_quantity": prev_qty, "current_quantity": new_qty}
 
-@app.get("/api/inventory/reorders")
+@app.get("/api/inventory/reorders", dependencies=[Depends(require_roles(["admin", "manager"]))])
 async def get_reorder_list(db: Session = Depends(get_db)):
     """Get all items that require replenishment using compute_item_status and real suggested qty."""
     items = db.query(Inventory).filter(Inventory.is_active == True).all()
@@ -1899,6 +2041,20 @@ async def trigger_reorder(
             "message": "Reorder could not be processed",
             "item": item.name
         }
+
+    ticket = create_activity_ticket(
+        db,
+        actor_username=current_user["username"],
+        actor_role=current_user.get("role", "manager"),
+        action_type="REORDER_APPLY",
+        entity_type="ITEM",
+        entity_ref=item.sku,
+        summary=f"{current_user['username']} triggered reorder for {item.sku} -> {po.po_number}",
+        status="DONE",
+        meta={"sku": item.sku, "po_number": po.po_number},
+        commit=True,
+    )
+    await broadcast_ticket_event(manager, "created", ticket)
 
     if alert:
         await manager.broadcast({"type": "reorder_alert", "data": alert})
@@ -2038,7 +2194,20 @@ async def stock_in(
         target_id=item.sku,
         details=f"Received {req.quantity} units of {item.name}. Balance: {item.quantity}."
     ))
+    ticket = create_activity_ticket(
+        db,
+        actor_username=current_user["username"],
+        actor_role=current_user.get("role", "storekeeper"),
+        action_type="STOCK_IN",
+        entity_type="ITEM",
+        entity_ref=item.sku,
+        summary=f"{current_user['username']} received {req.quantity} x {item.sku}",
+        status="DONE",
+        meta={"item_id": item.id, "sku": item.sku, "quantity": req.quantity, "reference": req.reference},
+    )
     db.commit()
+    db.refresh(ticket)
+    await broadcast_ticket_event(manager, "created", ticket)
 
     # Requirement C: Event trigger after stock in
     await trigger_replenishment_events([item.id], db, user=current_user["username"])
@@ -2051,7 +2220,7 @@ async def stock_in(
     stats = _compute_stats(db)
     await manager.broadcast({"type": "stats_update", "data": stats})
 
-    return {"status": "success", "sku": item.sku, "quantity_added": req.quantity,
+    return {"status": "success", "ticket_no": ticket.ticket_no, "sku": item.sku, "quantity_added": req.quantity,
             "current_quantity": item.quantity, "movement_id": movement.movement_id}
 
 
@@ -2081,9 +2250,67 @@ async def stock_out(
                 "current_quantity": item.quantity,
                 "movement_id": existing.movement_id
             }
+        existing_ticket = db.query(ActivityTicket).filter(
+            ActivityTicket.action_type == "STOCK_OUT",
+            ActivityTicket.entity_ref == item.sku,
+            ActivityTicket.meta_json.like(f'%"client_id": "{req.client_id}"%'),
+        ).first()
+        if existing_ticket:
+            return {
+                "status": "idempotent_replay",
+                "message": "Stock dispatch already queued for approval.",
+                "sku": item.sku,
+                "current_quantity": item.quantity,
+                "ticket_no": existing_ticket.ticket_no,
+            }
 
     if item.quantity < req.quantity:
         raise HTTPException(status_code=400, detail=f"Insufficient stock. Available: {item.quantity}, requested: {req.quantity}")
+
+    if current_user.get("role") == "storekeeper":
+        limit_row = db.query(AppSetting).filter(AppSetting.key == "stock_out_approval_limit").first()
+        val_row = db.query(AppSetting).filter(AppSetting.key == "stock_out_approval_value").first()
+        limit_qty = int(limit_row.value) if (limit_row and str(limit_row.value).isdigit()) else 100
+        try:
+            limit_val = float(val_row.value) if (val_row and val_row.value) else 0.0
+        except ValueError:
+            limit_val = 0.0
+        est_value = req.quantity * float(item.unit_cost or 0.0)
+        if req.quantity > limit_qty or (limit_val > 0 and est_value > limit_val):
+            ticket = create_activity_ticket(
+                db,
+                actor_username=current_user["username"],
+                actor_role="storekeeper",
+                action_type="STOCK_OUT",
+                entity_type="ITEM",
+                entity_ref=item.sku,
+                summary=f"{current_user['username']} requested stock out of {req.quantity} x {item.sku} (requires approval)",
+                status="PENDING_APPROVAL",
+                meta={
+                    "item_id": item.id,
+                    "sku": item.sku,
+                    "quantity": req.quantity,
+                    "customer": req.customer or "Welding Line",
+                    "invoice_no": req.invoice_no or "DISP-ISSUE",
+                    "client_id": req.client_id,
+                },
+            )
+            db.add(AuditLog(
+                timestamp=datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                action="STOCK_OUT_REQUESTED", user=current_user["username"],
+                target_id=item.sku,
+                details=f"Requested stock out of {req.quantity} units of {item.name}. Ticket: {ticket.ticket_no}."
+            ))
+            db.commit()
+            db.refresh(ticket)
+            await broadcast_ticket_event(manager, "created", ticket)
+            return {
+                "status": "pending_approval",
+                "ticket_no": ticket.ticket_no,
+                "sku": item.sku,
+                "current_quantity": item.quantity,
+                "message": f"Stock out submitted for manager approval ({ticket.ticket_no}).",
+            }
 
     item.quantity -= req.quantity
     item.last_updated = datetime.datetime.now().isoformat()
@@ -2104,7 +2331,20 @@ async def stock_out(
         target_id=item.sku,
         details=f"Dispatched {req.quantity} units of {item.name}. Balance: {item.quantity}."
     ))
+    ticket = create_activity_ticket(
+        db,
+        actor_username=current_user["username"],
+        actor_role=current_user.get("role", "storekeeper"),
+        action_type="STOCK_OUT",
+        entity_type="ITEM",
+        entity_ref=item.sku,
+        summary=f"{current_user['username']} dispatched {req.quantity} x {item.sku}",
+        status="DONE",
+        meta={"item_id": item.id, "sku": item.sku, "quantity": req.quantity, "customer": req.customer or "Welding Line"},
+    )
     db.commit()
+    db.refresh(ticket)
+    await broadcast_ticket_event(manager, "created", ticket)
 
     # Requirement C: Event trigger after stock out
     await trigger_replenishment_events([item.id], db, user=current_user["username"])
@@ -2117,13 +2357,13 @@ async def stock_out(
     stats = _compute_stats(db)
     await manager.broadcast({"type": "stats_update", "data": stats})
 
-    return {"status": "success", "sku": item.sku, "quantity_dispatched": req.quantity,
+    return {"status": "success", "ticket_no": ticket.ticket_no, "sku": item.sku, "quantity_dispatched": req.quantity,
             "current_quantity": item.quantity, "movement_id": movement.movement_id}
 
 
 # ─── Stock Movements Ledger API ───────────────────────────────────────
 
-@app.get("/api/stock-movements")
+@app.get("/api/stock-movements", dependencies=[Depends(get_current_user)])
 async def get_stock_movements(
     item_id: Optional[int] = None,
     sku: Optional[str] = None,
@@ -2331,10 +2571,26 @@ def _po_to_dict(p: Procurement) -> dict:
         ] if p.items else []
     }
 
+def _strip_po_prices(po_dict: dict) -> dict:
+    """Remove price/cost/total fields from a PO dict for storekeeper view."""
+    d = dict(po_dict)
+    d.pop("total_amount", None)
+    if "items" in d and isinstance(d["items"], list):
+        d["items"] = [
+            {k: v for k, v in it.items() if k not in ("unit_cost", "total")}
+            for it in d["items"]
+        ]
+    return d
+
 @app.get("/api/procurement")
-async def get_procurement(db: Session = Depends(get_db)):
+async def get_procurement(
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
     """Return all Purchase Orders."""
     orders = db.query(Procurement).order_by(Procurement.id.desc()).all()
+    if current_user.get("role") == "storekeeper":
+        return [_strip_po_prices(_po_to_dict(p)) for p in orders]
     return [_po_to_dict(p) for p in orders]
 
 
@@ -2371,7 +2627,11 @@ async def get_sample_documents(
     ]
 
 @app.get("/api/procurement/{po_id}")
-async def get_purchase_order(po_id: str, db: Session = Depends(get_db)):
+async def get_purchase_order(
+    po_id: str,
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
     """Return a single Purchase Order with full details and line items."""
     po = None
     if po_id.isdigit():
@@ -2384,6 +2644,8 @@ async def get_purchase_order(po_id: str, db: Session = Depends(get_db)):
         ).first()
     if not po:
         raise HTTPException(status_code=404, detail="Purchase Order not found.")
+    if current_user.get("role") == "storekeeper":
+        return _strip_po_prices(_po_to_dict(po))
     return _po_to_dict(po)
 
 @app.post("/api/procurement")
@@ -2466,13 +2728,26 @@ async def create_purchase_order(
         target_id=po_num,
         details=f"Raised Purchase Order {po_num} with {vendor_name} (Rs. {po.total_value:,.2f})."
     ))
+    ticket = create_activity_ticket(
+        db,
+        actor_username=current_user["username"],
+        actor_role=current_user.get("role", "manager"),
+        action_type="PO_CREATE",
+        entity_type="PO",
+        entity_ref=po_num,
+        summary=f"{current_user['username']} created PO {po_num} for {vendor_name}",
+        status="DONE",
+        meta={"po_id": po.id, "po_number": po_num, "vendor_name": vendor_name, "total_value": po.total_value},
+    )
     db.commit()
+    db.refresh(ticket)
+    await broadcast_ticket_event(manager, "created", ticket)
 
     await manager.broadcast({"type": "po_created", "data": _po_to_dict(po)})
     stats = _compute_stats(db)
     await manager.broadcast({"type": "stats_update", "data": stats})
 
-    return {"status": "success", "id": po.id, "po_id": po.po_number, "po_number": po.po_number, "vendor_name": vendor_name, "total_value": po.total_value}
+    return {"status": "success", "ticket_no": ticket.ticket_no, "id": po.id, "po_id": po.po_number, "po_number": po.po_number, "vendor_name": vendor_name, "total_value": po.total_value}
 
 @app.post("/api/procurement/{po_id}/approve")
 async def approve_purchase_order(
@@ -2501,14 +2776,31 @@ async def approve_purchase_order(
         target_id=po.po_number,
         details=f"Approved Purchase Order {po.po_number}."
     ))
+    parent_no = find_parent_ticket_no(db, "PO", po.po_number, ["PO_CREATE"])
+    ticket = create_activity_ticket(
+        db,
+        actor_username=current_user["username"],
+        actor_role=current_user.get("role", "manager"),
+        action_type="PO_APPROVE",
+        entity_type="PO",
+        entity_ref=po.po_number,
+        summary=f"{current_user['username']} approved PO {po.po_number}",
+        status="APPROVED",
+        parent_ticket_no=parent_no,
+        approver_username=current_user["username"],
+        approved_at=datetime.datetime.now().isoformat(timespec="seconds"),
+        meta={"po_id": po.id, "po_number": po.po_number},
+    )
     db.commit()
+    db.refresh(ticket)
     queue_po_approval_email(po, db)
+    await broadcast_ticket_event(manager, "created", ticket)
 
     await manager.broadcast({"type": "po_status_change", "data": {"id": po.id, "po_number": po.po_number, "status": "APPROVED"}})
     stats = _compute_stats(db)
     await manager.broadcast({"type": "stats_update", "data": stats})
 
-    return {"status": "success", "po_number": po.po_number, "status": "APPROVED", "new_status": "APPROVED"}
+    return {"status": "success", "ticket_no": ticket.ticket_no, "po_number": po.po_number, "status": "APPROVED", "new_status": "APPROVED"}
 
 @app.post("/api/procurement/{po_id}/receive")
 async def receive_purchase_order(
@@ -2589,7 +2881,27 @@ async def receive_purchase_order(
         target_id=po.po_number,
         details=f"{'Fully received' if all_fully_received else 'Partially received'} items for Purchase Order {po.po_number} into Central Store."
     ))
+    parent_no = find_parent_ticket_no(db, "PO", po.po_number, ["PO_APPROVE", "PO_CREATE"])
+    received_parts = []
+    for line in po.items:
+        if line.item:
+            received_parts.append(f"{line.received_qty or line.qty} x {line.item.sku}")
+    summary_items = ", ".join(received_parts[:3]) if received_parts else po.po_number
+    ticket = create_activity_ticket(
+        db,
+        actor_username=current_user["username"],
+        actor_role=current_user.get("role", "storekeeper"),
+        action_type="PO_RECEIVE",
+        entity_type="PO",
+        entity_ref=po.po_number,
+        summary=f"{current_user['username']} received {summary_items} against {po.po_number}",
+        status="DONE",
+        parent_ticket_no=parent_no,
+        meta={"po_id": po.id, "po_number": po.po_number, "po_status": po.status},
+    )
     db.commit()
+    db.refresh(ticket)
+    await broadcast_ticket_event(manager, "created", ticket)
 
     # Requirement C: Event trigger after PO receive
     await trigger_replenishment_events([l.item_id for l in po.items], db, user=current_user["username"])
@@ -2598,7 +2910,7 @@ async def receive_purchase_order(
     stats = _compute_stats(db)
     await manager.broadcast({"type": "stats_update", "data": stats})
 
-    return {"status": "success", "po_number": po.po_number, "status": po.status, "new_status": po.status}
+    return {"status": "success", "ticket_no": ticket.ticket_no, "po_number": po.po_number, "status": po.status, "new_status": po.status}
 
 @app.post("/api/procurement/{po_id}/cancel")
 async def cancel_purchase_order(
@@ -2628,7 +2940,22 @@ async def cancel_purchase_order(
         target_id=po.po_number,
         details=f"Cancelled Purchase Order {po.po_number}."
     ))
+    parent_no = find_parent_ticket_no(db, "PO", po.po_number)
+    ticket = create_activity_ticket(
+        db,
+        actor_username=current_user["username"],
+        actor_role=current_user.get("role", "manager"),
+        action_type="PO_CANCEL",
+        entity_type="PO",
+        entity_ref=po.po_number,
+        summary=f"{current_user['username']} cancelled PO {po.po_number}",
+        status="DONE",
+        parent_ticket_no=parent_no,
+        meta={"po_id": po.id, "po_number": po.po_number},
+    )
     db.commit()
+    db.refresh(ticket)
+    await broadcast_ticket_event(manager, "created", ticket)
 
     # Requirement C: Event trigger after PO cancel (items on cancelled PO)
     await trigger_replenishment_events(po_item_ids, db, user=current_user["username"])
@@ -2725,6 +3052,24 @@ async def confirm_scanned_delivery(
     except ValueError as ve:
         raise HTTPException(status_code=400, detail=str(ve))
 
+    po_ref = res.get("po_number")
+    parent_no = find_parent_ticket_no(db, "PO", po_ref, ["PO_APPROVE", "PO_CREATE"]) if po_ref else None
+    ticket = create_activity_ticket(
+        db,
+        actor_username=current_user["username"],
+        actor_role=current_user.get("role", "storekeeper"),
+        action_type="CHALLAN_SCAN",
+        entity_type="PO" if po_ref else "CHALLAN",
+        entity_ref=po_ref or f"EXT-{extraction_id}",
+        summary=f"{current_user['username']} confirmed challan scan for {po_ref or f'EXT-{extraction_id}'}",
+        status="DONE",
+        parent_ticket_no=parent_no,
+        meta={"extraction_id": extraction_id, "po_number": po_ref, "po_status": res.get("po_status")},
+        commit=True,
+    )
+    await broadcast_ticket_event(manager, "created", ticket)
+    res["ticket_no"] = ticket.ticket_no
+
     # Event triggers and real-time broadcasts
     stats = _compute_stats(db)
     await manager.broadcast({"type": "stats_update", "data": stats})
@@ -2756,7 +3101,7 @@ async def get_doc_scan_accuracy(
     return get_scan_accuracy_report(db)
 
 
-@app.get("/api/pdf/dispatch/{movement_id}")
+@app.get("/api/pdf/dispatch/{movement_id}", dependencies=[Depends(get_current_user)])
 async def download_dispatch_note_pdf(movement_id: str, db: Session = Depends(get_db)):
     """Generate official Goods Dispatch Note / Issue Challan PDF."""
     movement = None
@@ -2797,8 +3142,8 @@ async def download_dispatch_note_pdf(movement_id: str, db: Session = Depends(get
         headers={"Content-Disposition": f'attachment; filename="{filename}"'}
     )
 
-@app.get("/api/pdf/dashboard-report")
-@app.get("/api/v2/generate-report")
+@app.get("/api/pdf/dashboard-report", dependencies=[Depends(require_roles(["admin", "manager"]))])
+@app.get("/api/v2/generate-report", dependencies=[Depends(require_roles(["admin", "manager"]))])
 async def download_valuation_report_pdf(db: Session = Depends(get_db)):
     """Generate executive inventory valuation report PDF."""
     stats = _compute_stats(db)
@@ -2818,8 +3163,8 @@ async def download_valuation_report_pdf(db: Session = Depends(get_db)):
         headers={"Content-Disposition": f'attachment; filename="{filename}"'}
     )
 
-@app.get("/api/pdf/bulk-procurement")
-@app.get("/api/procurement/download/all")
+@app.get("/api/pdf/bulk-procurement", dependencies=[Depends(require_roles(["admin", "manager"]))])
+@app.get("/api/procurement/download/all", dependencies=[Depends(require_roles(["admin", "manager"]))])
 async def download_bulk_po_pdf(db: Session = Depends(get_db)):
     """Generate and stream a multi-page PDF containing all purchase orders."""
     pos = db.query(Procurement).all()
@@ -2834,8 +3179,8 @@ async def download_bulk_po_pdf(db: Session = Depends(get_db)):
         headers={"Content-Disposition": 'attachment; filename="Anishka_All_Purchase_Orders.pdf"'}
     )
 
-@app.get("/api/procurement/{po_id}/pdf")
-@app.get("/api/pdf/{po_id}")
+@app.get("/api/procurement/{po_id}/pdf", dependencies=[Depends(require_roles(["admin", "manager"]))])
+@app.get("/api/pdf/{po_id}", dependencies=[Depends(require_roles(["admin", "manager"]))])
 async def download_po_pdf(po_id: str, db: Session = Depends(get_db)):
     """Generate and stream a professional Purchase Order PDF."""
     po = db.query(Procurement).filter(
@@ -2896,8 +3241,8 @@ def _supplier_to_dict(s: Vendor, db: Session) -> dict:
         "open_po_value": open_val
     }
 
-@app.get("/api/vendors")
-@app.get("/api/suppliers")
+@app.get("/api/vendors", dependencies=[Depends(require_roles(["admin", "manager"]))])
+@app.get("/api/suppliers", dependencies=[Depends(require_roles(["admin", "manager"]))])
 async def get_suppliers(db: Session = Depends(get_db)):
     """Return all approved welding suppliers and OEMs with open PO counts and values."""
     suppliers = db.query(Vendor).all()
@@ -2979,7 +3324,7 @@ async def update_supplier(
 
 # ─── Low-Stock Replenishment Reports & Export Engine ──────────────────
 
-@app.get("/api/export/low-stock/pdf")
+@app.get("/api/export/low-stock/pdf", dependencies=[Depends(require_roles(["admin", "manager"]))])
 async def export_low_stock_pdf(db: Session = Depends(get_db)):
     """Generate low-stock replenishment alert report PDF."""
     items = db.query(Inventory).filter(Inventory.is_active == True).all()
@@ -3006,7 +3351,7 @@ async def export_low_stock_pdf(db: Session = Depends(get_db)):
         headers={"Content-Disposition": f'attachment; filename="{filename}"'}
     )
 
-@app.get("/api/export/low-stock/excel")
+@app.get("/api/export/low-stock/excel", dependencies=[Depends(require_roles(["admin", "manager"]))])
 async def export_low_stock_excel(db: Session = Depends(get_db)):
     """Generate low-stock replenishment report Excel."""
     items = db.query(Inventory).filter(Inventory.is_active == True).all()
@@ -3042,7 +3387,7 @@ async def export_low_stock_excel(db: Session = Depends(get_db)):
         headers={"Content-Disposition": f'attachment; filename="{filename}"'}
     )
 
-@app.get("/api/export/low-stock/csv")
+@app.get("/api/export/low-stock/csv", dependencies=[Depends(require_roles(["admin", "manager"]))])
 async def export_low_stock_csv(db: Session = Depends(get_db)):
     """Generate low-stock replenishment report CSV."""
     items = db.query(Inventory).filter(Inventory.is_active == True).all()
@@ -3068,7 +3413,7 @@ async def export_low_stock_csv(db: Session = Depends(get_db)):
 
 # ─── Bulk CSV Import & Template ──────────────────────────────────────
 
-@app.get("/api/import/sample")
+@app.get("/api/import/sample", dependencies=[Depends(require_roles(["admin", "manager"]))])
 async def get_import_sample_template():
     """Download sample CSV template for bulk welding spares catalog import."""
     sample_csv = (
@@ -3234,8 +3579,8 @@ async def import_csv_catalog(
 
 # ─── Standard CSV Export Engine ───────────────────────────────────────
 
-@app.get("/api/export/csv/{export_type}")
-@app.get("/api/export/{export_type}")
+@app.get("/api/export/csv/{export_type}", dependencies=[Depends(require_roles(["admin", "manager"]))])
+@app.get("/api/export/{export_type}", dependencies=[Depends(require_roles(["admin", "manager"]))])
 async def export_csv(export_type: str, db: Session = Depends(get_db)):
     """Export catalog, movements, suppliers, or audit logs to CSV."""
     output = io.StringIO()
@@ -3286,8 +3631,8 @@ async def export_csv(export_type: str, db: Session = Depends(get_db)):
         headers={"Content-Disposition": f'attachment; filename="{filename}"'}
     )
 
-@app.get("/api/export/excel/{export_type}")
-@app.get("/api/export/comprehensive")
+@app.get("/api/export/excel/{export_type}", dependencies=[Depends(require_roles(["admin", "manager"]))])
+@app.get("/api/export/comprehensive", dependencies=[Depends(require_roles(["admin", "manager"]))])
 async def export_excel(export_type: str = "comprehensive", db: Session = Depends(get_db)):
     """Generate a multi-tab professional Excel audit workbook."""
     wb = openpyxl.Workbook()
@@ -3425,12 +3770,12 @@ async def ai_chat_endpoint(
         )
         return result
 
-@app.get("/api/ai/health")
+@app.get("/api/ai/health", dependencies=[Depends(require_roles(["admin", "manager"]))])
 async def ai_health():
     """Verify Groq API connectivity and models."""
     return check_ai_health()
 
-@app.get("/api/ai/usage")
+@app.get("/api/ai/usage", dependencies=[Depends(require_roles(["admin"]))])
 async def ai_usage_stats(db: Session = Depends(get_db), current_user: dict = Depends(get_current_user)):
     """Return AI token usage statistics from AIChatLog."""
     logs = db.query(AIChatLog).all()
@@ -3528,16 +3873,16 @@ async def reset_demo_data(
 @app.get("/api/settings/automation")
 async def get_automation_settings_endpoint(
     db: Session = Depends(get_db),
-    current_user: dict = Depends(get_current_user)
+    current_user: dict = Depends(require_roles(["admin"]))
 ):
-    """Return current automation configuration for any authenticated user."""
+    """Return current automation configuration (admin only)."""
     return get_automation_settings_dict(db)
 
 @app.put("/api/settings/automation")
 async def update_automation_settings_endpoint(
     req: AutomationSettingsUpdate,
     db: Session = Depends(get_db),
-    current_user: dict = Depends(require_roles(["admin", "manager"]))
+    current_user: dict = Depends(require_roles(["admin"]))
 ):
     """Update automation settings with range validation, audit logging, and job rescheduling."""
     # Validate ranges
@@ -3635,7 +3980,7 @@ async def trigger_automation_run_now(
 @app.get("/api/automation/status")
 async def get_automation_status(
     db: Session = Depends(get_db),
-    current_user: dict = Depends(get_current_user)
+    current_user: dict = Depends(require_roles(["admin", "manager"]))
 ):
     """Return automation state, last run, next run, and 7-day aggregate counts."""
     settings = get_automation_settings_dict(db)
@@ -3959,9 +4304,24 @@ async def submit_cycle_count(
         target_id=cc.count_no,
         details=f"Submitted cycle count sheet {cc.count_no} for approval. Total variance items: {cc.variance_items}."
     ))
+    ticket = create_activity_ticket(
+        db,
+        actor_username=current_user["username"],
+        actor_role=current_user.get("role", "storekeeper"),
+        action_type="CYCLE_COUNT_SUBMIT",
+        entity_type="CYCLE_COUNT",
+        entity_ref=cc.count_no,
+        summary=f"{current_user['username']} submitted cycle count {cc.count_no} ({cc.variance_items} variances)",
+        status="PENDING_APPROVAL",
+        meta={"cycle_count_id": cc.id, "count_no": cc.count_no, "variance_items": cc.variance_items},
+    )
     db.commit()
     db.refresh(cc)
-    return _cycle_count_to_dict(cc, db)
+    db.refresh(ticket)
+    await broadcast_ticket_event(manager, "created", ticket)
+    res = _cycle_count_to_dict(cc, db)
+    res["ticket_no"] = ticket.ticket_no
+    return res
 
 
 @app.post("/api/cycle-counts/{cc_id}/approve")
@@ -4013,12 +4373,38 @@ async def approve_cycle_count(
     cc.approved_by = current_user["username"]
     cc.approved_at = now_iso
     cc.posted_at = now_iso
+
+    parent_no = find_parent_ticket_no(db, "CYCLE_COUNT", cc.count_no, ["CYCLE_COUNT_SUBMIT"])
+    if parent_no:
+        sub_t = db.query(ActivityTicket).filter(ActivityTicket.ticket_no == parent_no).first()
+        if sub_t and sub_t.status == "PENDING_APPROVAL":
+            sub_t.status = "APPROVED"
+            sub_t.approver_username = current_user["username"]
+            sub_t.approved_at = now_iso
+    ticket = create_activity_ticket(
+        db,
+        actor_username=current_user["username"],
+        actor_role=current_user.get("role", "manager"),
+        action_type="CYCLE_COUNT_APPROVE",
+        entity_type="CYCLE_COUNT",
+        entity_ref=cc.count_no,
+        summary=f"{current_user['username']} approved cycle count {cc.count_no}",
+        status="APPROVED",
+        parent_ticket_no=parent_no,
+        approver_username=current_user["username"],
+        approved_at=now_iso,
+        meta={"cycle_count_id": cc.id, "count_no": cc.count_no},
+    )
     db.commit()
     db.refresh(cc)
+    db.refresh(ticket)
+    await broadcast_ticket_event(manager, "created", ticket)
 
     stats = _compute_stats(db)
     await manager.broadcast({"type": "stats_update", "data": stats})
-    return _cycle_count_to_dict(cc, db)
+    res = _cycle_count_to_dict(cc, db)
+    res["ticket_no"] = ticket.ticket_no
+    return res
 
 
 @app.post("/api/cycle-counts/{cc_id}/reject")
@@ -4044,9 +4430,35 @@ async def reject_cycle_count(
         target_id=cc.count_no,
         details=f"Cycle count sheet {cc.count_no} rejected: {cc.approval_notes}"
     ))
+    now_iso = datetime.datetime.now().isoformat(timespec="seconds")
+    parent_no = find_parent_ticket_no(db, "CYCLE_COUNT", cc.count_no, ["CYCLE_COUNT_SUBMIT"])
+    if parent_no:
+        sub_t = db.query(ActivityTicket).filter(ActivityTicket.ticket_no == parent_no).first()
+        if sub_t and sub_t.status == "PENDING_APPROVAL":
+            sub_t.status = "REJECTED"
+            sub_t.approver_username = current_user["username"]
+            sub_t.approved_at = now_iso
+    ticket = create_activity_ticket(
+        db,
+        actor_username=current_user["username"],
+        actor_role=current_user.get("role", "manager"),
+        action_type="CYCLE_COUNT_REJECT",
+        entity_type="CYCLE_COUNT",
+        entity_ref=cc.count_no,
+        summary=f"{current_user['username']} rejected cycle count {cc.count_no}: {cc.approval_notes}",
+        status="REJECTED",
+        parent_ticket_no=parent_no,
+        approver_username=current_user["username"],
+        approved_at=now_iso,
+        meta={"cycle_count_id": cc.id, "count_no": cc.count_no},
+    )
     db.commit()
     db.refresh(cc)
-    return _cycle_count_to_dict(cc, db)
+    db.refresh(ticket)
+    await broadcast_ticket_event(manager, "created", ticket)
+    res = _cycle_count_to_dict(cc, db)
+    res["ticket_no"] = ticket.ticket_no
+    return res
 
 if __name__ == "__main__":
     import uvicorn
@@ -4058,7 +4470,7 @@ if __name__ == "__main__":
 async def get_outbox_messages(
     limit: int = 50,
     db: Session = Depends(get_db),
-    current_user: dict = Depends(get_current_user)
+    current_user: dict = Depends(require_roles(["admin", "manager"]))
 ):
     """Retrieve queued, sent, and simulated email outbox messages."""
     records = db.query(Outbox).order_by(Outbox.id.desc()).limit(limit).all()
@@ -4141,7 +4553,7 @@ async def resend_outbox_message(
 @app.get("/api/digest/latest")
 async def get_latest_daily_digest(
     db: Session = Depends(get_db),
-    current_user: dict = Depends(get_current_user)
+    current_user: dict = Depends(require_roles(["admin", "manager"]))
 ):
     """Fetch the latest daily operations digest summary."""
     rec = db.query(Outbox).filter(Outbox.related_po == "DAILY_DIGEST").order_by(Outbox.id.desc()).first()
@@ -4178,7 +4590,7 @@ async def trigger_daily_digest_now(
 @app.get("/api/inventory/reorder-level-suggestions")
 async def get_reorder_level_suggestions(
     db: Session = Depends(get_db),
-    current_user: dict = Depends(get_current_user)
+    current_user: dict = Depends(require_roles(["admin", "manager"]))
 ):
     """
     Review Reorder Levels:
@@ -4200,7 +4612,7 @@ async def get_reorder_level_suggestions(
 @app.get("/api/inventory/dead-stock")
 async def get_dead_stock_endpoint(
     db: Session = Depends(get_db),
-    current_user: dict = Depends(get_current_user)
+    current_user: dict = Depends(require_roles(["admin", "manager"]))
 ):
     """Return dead stock items with idle days, tied up capital, and suggested recovery actions."""
     return get_dead_stock_analysis(db)
@@ -4209,7 +4621,7 @@ async def get_dead_stock_endpoint(
 @app.get("/api/export/dead-stock/csv")
 async def export_dead_stock_csv(
     db: Session = Depends(get_db),
-    current_user: dict = Depends(get_current_user)
+    current_user: dict = Depends(require_roles(["admin", "manager"]))
 ):
     """Export dead stock analysis as CSV."""
     data = get_dead_stock_analysis(db)
@@ -4318,6 +4730,14 @@ def _customer_to_dict(c: Customer, db: Session) -> dict:
         "credit_days": c.credit_days,
         "is_active": c.is_active,
         "whatsapp_opt_out": getattr(c, "whatsapp_opt_out", False) or False,
+        "status": getattr(c, "status", "ACTIVE") or "ACTIVE",
+        "auto_created": bool(getattr(c, "auto_created", False)),
+        "needs_review": bool(getattr(c, "needs_review", False)),
+        "source": getattr(c, "source", None) or "manual",
+        "payment_terms": getattr(c, "payment_terms", "Net 30") or "Net 30",
+        "confidence": getattr(c, "confidence", None),
+        "created_by": getattr(c, "created_by", None) or "",
+        "created_at": getattr(c, "created_at", None) or "",
         "outstanding_balance": outstanding,
         "open_orders_count": open_orders,
         "total_invoices": inv_count
@@ -4368,6 +4788,26 @@ def _sales_order_to_dict(so: SalesOrder, is_privileged: bool = False) -> dict:
         so.total_taxable = subtotal
         so.total_tax = tax
         so.grand_total = grand
+
+    if not is_privileged:
+        for line in items_out:
+            for k in ("unit_price", "taxable", "tax_amount", "line_total"):
+                line.pop(k, None)
+        return {
+            "id": so.id,
+            "order_no": so.order_no,
+            "customer_id": so.customer_id,
+            "customer_name": so.customer.name if so.customer else "Customer",
+            "customer_gstin": so.customer.gstin if so.customer else "",
+            "customer_state": so.customer.state if so.customer else "Haryana",
+            "customer_city": so.customer.city if so.customer else "",
+            "status": so.status,
+            "created_by": so.created_by,
+            "created_at": so.created_at,
+            "valid_until": so.valid_until or "",
+            "notes": so.notes or "",
+            "items": items_out
+        }
 
     return {
         "id": so.id,
@@ -4495,10 +4935,23 @@ async def create_customer(
         target_id=c.name,
         details=f"Onboarded client '{c.name}' in {c.city}, {c.state}. Credit limit: Rs. {c.credit_limit:,.2f}."
     ))
+    ticket = create_activity_ticket(
+        db,
+        actor_username=current_user["username"],
+        actor_role=current_user.get("role", "manager"),
+        action_type="CUSTOMER_CREATE",
+        entity_type="CUSTOMER",
+        entity_ref=c.name,
+        summary=f"{current_user['username']} onboarded customer {c.name} ({c.city})",
+        status="DONE",
+        meta={"customer_id": c.id, "name": c.name},
+    )
     db.commit()
     db.refresh(c)
+    db.refresh(ticket)
+    await broadcast_ticket_event(manager, "created", ticket)
     d = _customer_to_dict(c, db)
-    return {**d, "customer": d}
+    return {**d, "customer": d, "ticket_no": ticket.ticket_no}
 
 
 @app.get("/api/customers/{customer_id}")
@@ -4544,6 +4997,210 @@ async def update_customer(
     db.commit()
     db.refresh(c)
     return {"status": "success", "customer": _customer_to_dict(c, db)}
+
+
+class CustomerReviewConfirmRequest(BaseModel):
+    gstin: Optional[str] = None
+    state: Optional[str] = None
+    city: Optional[str] = None
+    phone: Optional[str] = None
+    contact_person: Optional[str] = None
+    credit_limit: Optional[float] = None
+    credit_days: Optional[int] = None
+    payment_terms: Optional[str] = None
+
+
+@app.post("/api/customers/{customer_id}/confirm-review")
+async def confirm_auto_created_customer(
+    customer_id: int,
+    req: Optional[CustomerReviewConfirmRequest] = None,
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(require_roles(["admin", "manager"])),
+):
+    """Manager/Admin one-click confirm & set terms for an auto-created or draft customer."""
+    c = db.query(Customer).filter(Customer.id == customer_id).first()
+    if not c:
+        raise HTTPException(status_code=404, detail="Customer not found.")
+
+    if req:
+        if req.gstin is not None:
+            g_valid, derived_state, g_reason = validate_gstin(req.gstin)
+            c.gstin = req.gstin.strip().upper() if req.gstin.strip() else None
+            if derived_state and not req.state:
+                c.state = derived_state
+        if req.state:
+            c.state = req.state.strip()
+        if req.city:
+            c.city = req.city.strip()
+        if req.phone is not None:
+            c.phone = req.phone.strip() or None
+        if req.contact_person is not None:
+            c.contact_person = req.contact_person.strip() or None
+        if req.credit_limit is not None:
+            c.credit_limit = float(req.credit_limit)
+        if req.credit_days is not None:
+            c.credit_days = int(req.credit_days)
+        if req.payment_terms is not None:
+            c.payment_terms = req.payment_terms.strip()
+
+    c.status = "ACTIVE"
+    c.needs_review = False
+    c.is_active = True
+
+    parent_no = find_parent_ticket_no(db, "CUSTOMER", c.name, ["CUSTOMER_CREATE"])
+    if parent_no:
+        pt = db.query(ActivityTicket).filter(ActivityTicket.ticket_no == parent_no).first()
+        if pt and pt.status == "PENDING_APPROVAL":
+            pt.status = "APPROVED"
+            pt.approver_username = current_user["username"]
+            pt.approved_at = datetime.datetime.now().isoformat(timespec="seconds")
+
+    db.add(AuditLog(
+        timestamp=datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        action="CUSTOMER_REVIEW_CONFIRMED",
+        user=current_user["username"],
+        target_id=c.name,
+        details=f"Confirmed customer '{c.name}' (credit limit Rs. {c.credit_limit:,.2f}, terms: {c.payment_terms}).",
+    ))
+    ticket = create_activity_ticket(
+        db,
+        actor_username=current_user["username"],
+        actor_role=current_user.get("role", "manager"),
+        action_type="CUSTOMER_REVIEW_CONFIRM",
+        entity_type="CUSTOMER",
+        entity_ref=c.name,
+        summary=f"{current_user['username']} confirmed customer {c.name}",
+        status="APPROVED",
+        parent_ticket_no=parent_no,
+        approver_username=current_user["username"],
+        approved_at=datetime.datetime.now().isoformat(timespec="seconds"),
+        meta={"customer_id": c.id, "credit_limit": c.credit_limit, "payment_terms": c.payment_terms},
+    )
+    db.commit()
+    db.refresh(c)
+    db.refresh(ticket)
+    await broadcast_ticket_event(manager, "created", ticket)
+    return {"status": "success", "ticket_no": ticket.ticket_no, "customer": _customer_to_dict(c, db)}
+
+
+class WhatsAppOptInRequest(BaseModel):
+    name: Optional[str] = None
+    phone: str
+    gstin: Optional[str] = None
+    city: Optional[str] = None
+    state: Optional[str] = None
+
+
+@app.post("/api/customers/whatsapp-opt-in")
+async def capture_customer_whatsapp_opt_in(
+    req: WhatsAppOptInRequest,
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(require_roles(["admin", "manager"])),
+):
+    """Auto-capture or link a customer from an incoming WhatsApp opt-in message."""
+    res = auto_capture_customer(
+        db,
+        name=req.name,
+        gstin=req.gstin,
+        phone=req.phone,
+        city=req.city,
+        state=req.state,
+        source="whatsapp",
+        actor_username=current_user["username"],
+        actor_role=current_user.get("role", "manager"),
+        commit=True,
+    )
+    if res.get("ticket"):
+        await broadcast_ticket_event(manager, "created", res["ticket"])
+    return {
+        "status": "success",
+        "action": res["action"],
+        "confidence": res["confidence"],
+        "gstin_valid": res["gstin_valid"],
+        "toast": res["toast"],
+        "ticket_no": res["ticket"].ticket_no if res.get("ticket") else None,
+        "customer": _customer_to_dict(res["customer"], db),
+    }
+
+
+@app.post("/api/customers/scan-document")
+async def scan_customer_document(
+    file: Optional[UploadFile] = File(None),
+    raw_text: Optional[str] = Form(None),
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(require_roles(["admin", "manager"])),
+):
+    """
+    Scan an uploaded customer PO, visiting card, or GST certificate (reusing doc_scanner)
+    and auto-capture or draft the customer record.
+    """
+    import re as _re
+    extracted_text = (raw_text or "").strip()
+    doc_name = "uploaded_doc"
+    if file is not None:
+        file_bytes = await file.read()
+        if not file_bytes:
+            raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+        doc_name = file.filename or "customer_doc"
+        save_uploaded_document(file_bytes, doc_name, file.content_type or "application/octet-stream")
+        if not extracted_text:
+            try:
+                extracted_text = file_bytes.decode("utf-8", errors="ignore")
+            except Exception:
+                extracted_text = ""
+
+    if not extracted_text:
+        raise HTTPException(status_code=400, detail="Provide a document file or raw_text to scan.")
+
+    # Extract GSTIN, phone, email, name, city from text
+    gstin_m = _re.search(r"\b([0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z])\b", extracted_text.upper())
+    phone_m = _re.search(r"(?:\+91[\s-]?)?([6-9]\d{9})\b", _re.sub(r"[\s-]", "", extracted_text))
+    email_m = _re.search(r"[\w.+-]+@[\w-]+\.[\w.-]+", extracted_text)
+
+    name_val = None
+    city_val = None
+    contact_val = None
+    for line in extracted_text.splitlines():
+        l = line.strip()
+        if not l:
+            continue
+        low = l.lower()
+        if not name_val and any(k in low for k in ("company:", "customer:", "buyer:", "m/s", "legal name:")):
+            name_val = _re.sub(r"^(company|customer|buyer|legal name|m/s)\s*[:\-]?\s*", "", l, flags=_re.I).strip()
+        elif not city_val and any(k in low for k in ("city:", "address:", "location:")):
+            city_val = _re.sub(r"^(city|address|location)\s*[:\-]?\s*", "", l, flags=_re.I).strip().split(",")[0].strip()
+        elif not contact_val and any(k in low for k in ("contact:", "attn:", "name:")):
+            contact_val = _re.sub(r"^(contact|attn|name)\s*[:\-]?\s*", "", l, flags=_re.I).strip()
+
+    if not name_val:
+        first_line = next((ln.strip() for ln in extracted_text.splitlines() if ln.strip()), "Scanned Customer")
+        name_val = first_line[:80]
+
+    res = auto_capture_customer(
+        db,
+        name=name_val,
+        gstin=gstin_m.group(1) if gstin_m else None,
+        phone=phone_m.group(1) if phone_m else None,
+        city=city_val,
+        contact_person=contact_val,
+        email=email_m.group(0) if email_m else None,
+        source="doc_scan",
+        actor_username=current_user["username"],
+        actor_role=current_user.get("role", "manager"),
+        commit=True,
+    )
+    if res.get("ticket"):
+        await broadcast_ticket_event(manager, "created", res["ticket"])
+    return {
+        "status": "success",
+        "document": doc_name,
+        "action": res["action"],
+        "confidence": res["confidence"],
+        "gstin_valid": res["gstin_valid"],
+        "toast": res["toast"],
+        "ticket_no": res["ticket"].ticket_no if res.get("ticket") else None,
+        "customer": _customer_to_dict(res["customer"], db),
+    }
 
 
 @app.get("/api/customers/{customer_id}/ledger")
@@ -4650,8 +5307,28 @@ async def create_sales_order(
     db: Session = Depends(get_db),
     current_user: dict = Depends(require_roles(["admin", "manager"]))
 ):
-    """Create a Quotation or Sales Order (admin/manager)."""
-    cust = db.query(Customer).filter(Customer.id == req.customer_id).first()
+    """Create a Quotation or Sales Order (admin/manager). Auto-captures customer if name/GSTIN/phone provided."""
+    cust = None
+    if req.customer_id:
+        cust = db.query(Customer).filter(Customer.id == req.customer_id).first()
+    if not cust and (req.customer_name or req.customer_gstin or req.customer_phone):
+        is_q = bool(req.is_quote) if req.is_quote is not None else (not req.status or req.status.upper() == "QUOTE")
+        cap = auto_capture_customer(
+            db,
+            name=req.customer_name,
+            gstin=req.customer_gstin,
+            phone=req.customer_phone,
+            city=req.customer_city,
+            state=req.customer_state,
+            contact_person=req.customer_contact,
+            source="quote" if is_q else "sales_order",
+            actor_username=current_user["username"],
+            actor_role=current_user.get("role", "manager"),
+            commit=False,
+        )
+        cust = cap["customer"]
+        if cap.get("ticket"):
+            await broadcast_ticket_event(manager, "created", cap["ticket"])
     if not cust:
         raise HTTPException(status_code=400, detail="Customer not found.")
 
@@ -4804,10 +5481,23 @@ async def confirm_sales_order(
         target_id=so.order_no,
         details=f"Confirmed Sales Order {so.order_no} for {cust.name}. Reserved stock for {len(so.items)} lines. Total: Rs. {so.grand_total:,.2f}." + (f" Override: {so.override_reason}" if so.override_reason else "")
     ))
+    ticket = create_activity_ticket(
+        db,
+        actor_username=current_user["username"],
+        actor_role=current_user.get("role", "manager"),
+        action_type="SO_CONFIRM",
+        entity_type="SALES_ORDER",
+        entity_ref=so.order_no,
+        summary=f"{current_user['username']} confirmed sales order {so.order_no} for {cust.name}",
+        status="DONE",
+        meta={"order_id": so.id, "order_no": so.order_no, "override_reason": so.override_reason},
+    )
     db.commit()
     db.refresh(so)
+    db.refresh(ticket)
+    await broadcast_ticket_event(manager, "created", ticket)
     d = _sales_order_to_dict(so, is_privileged=True)
-    return {**d, "order": d}
+    return {**d, "order": d, "ticket_no": ticket.ticket_no}
 
 
 @app.post("/api/sales/orders/{order_id}/dispatch")
@@ -4882,10 +5572,26 @@ async def dispatch_sales_order(
         target_id=so.order_no,
         details=f"Dispatched {total_dispatched_this_batch} units for {so.order_no} to {so.customer.name}. New status: {so.status}."
     ))
+    parent_no = find_parent_ticket_no(db, "SALES_ORDER", so.order_no, ["SO_CONFIRM"])
+    ticket = create_activity_ticket(
+        db,
+        actor_username=current_user["username"],
+        actor_role=current_user.get("role", "storekeeper"),
+        action_type="SO_DISPATCH",
+        entity_type="SALES_ORDER",
+        entity_ref=so.order_no,
+        summary=f"{current_user['username']} dispatched {total_dispatched_this_batch} units for {so.order_no}",
+        status="DONE",
+        parent_ticket_no=parent_no,
+        meta={"order_id": so.id, "order_no": so.order_no, "dispatched_qty": total_dispatched_this_batch},
+    )
     db.commit()
     db.refresh(so)
-    d = _sales_order_to_dict(so, is_privileged=True)
-    return {**d, "order": d}
+    db.refresh(ticket)
+    await broadcast_ticket_event(manager, "created", ticket)
+    is_priv = current_user.get("role") in ("admin", "manager")
+    d = _sales_order_to_dict(so, is_privileged=is_priv)
+    return {**d, "order": d, "ticket_no": ticket.ticket_no}
 
 
 @app.post("/api/sales/orders/{order_id}/invoice")
@@ -4944,10 +5650,25 @@ async def invoice_sales_order(
         target_id=inv.invoice_no,
         details=f"Generated Tax Invoice {inv.invoice_no} for order {so.order_no} ({so.customer.name}). Total: Rs. {inv.total:,.2f}."
     ))
+    parent_no = find_parent_ticket_no(db, "SALES_ORDER", so.order_no, ["SO_DISPATCH", "SO_CONFIRM"])
+    ticket = create_activity_ticket(
+        db,
+        actor_username=current_user["username"],
+        actor_role=current_user.get("role", "manager"),
+        action_type="INVOICE_CREATE",
+        entity_type="INVOICE",
+        entity_ref=inv.invoice_no,
+        summary=f"{current_user['username']} generated invoice {inv.invoice_no} for {so.order_no}",
+        status="DONE",
+        parent_ticket_no=parent_no,
+        meta={"invoice_id": inv.id, "invoice_no": inv.invoice_no, "order_no": so.order_no},
+    )
     db.commit()
     db.refresh(inv)
+    db.refresh(ticket)
+    await broadcast_ticket_event(manager, "created", ticket)
     d = _invoice_to_dict(inv)
-    return {**d, "invoice": d}
+    return {**d, "invoice": d, "ticket_no": ticket.ticket_no}
 
 
 @app.post("/api/sales/orders/{order_id}/cancel")
@@ -5023,7 +5744,7 @@ async def get_invoices(
     customer_id: Optional[int] = None,
     search: Optional[str] = None,
     db: Session = Depends(get_db),
-    current_user: dict = Depends(get_current_user)
+    current_user: dict = Depends(require_roles(["admin", "manager"]))
 ):
     """List Tax Invoices with payment balance status."""
     q = db.query(Invoice).order_by(Invoice.id.desc())
@@ -5043,7 +5764,7 @@ async def get_invoices(
 async def get_single_invoice(
     invoice_id: int,
     db: Session = Depends(get_db),
-    current_user: dict = Depends(get_current_user)
+    current_user: dict = Depends(require_roles(["admin", "manager"]))
 ):
     """Retrieve single invoice details and payment history."""
     inv = db.query(Invoice).filter(Invoice.id == invoice_id).first()
@@ -5094,16 +5815,31 @@ async def record_invoice_payment(
         target_id=inv.invoice_no,
         details=f"Recorded Rs. {req.amount:,.2f} payment via {pmt.mode} for {inv.invoice_no} ({inv.customer.name}). Ref: {pmt.reference or 'N/A'}. New status: {inv.status}."
     ))
+    parent_no = find_parent_ticket_no(db, "INVOICE", inv.invoice_no, ["INVOICE_CREATE"])
+    ticket = create_activity_ticket(
+        db,
+        actor_username=current_user["username"],
+        actor_role=current_user.get("role", "manager"),
+        action_type="PAYMENT",
+        entity_type="INVOICE",
+        entity_ref=inv.invoice_no,
+        summary=f"{current_user['username']} recorded payment Rs. {req.amount:,.2f} for {inv.invoice_no}",
+        status="DONE",
+        parent_ticket_no=parent_no,
+        meta={"invoice_id": inv.id, "invoice_no": inv.invoice_no, "amount": req.amount, "mode": pmt.mode},
+    )
     db.commit()
     db.refresh(inv)
-    return {"status": "success", "invoice": _invoice_to_dict(inv)}
+    db.refresh(ticket)
+    await broadcast_ticket_event(manager, "created", ticket)
+    return {"status": "success", "ticket_no": ticket.ticket_no, "invoice": _invoice_to_dict(inv)}
 
 
 @app.get("/api/invoices/{invoice_id}/pdf")
 async def download_invoice_pdf(
     invoice_id: int,
     db: Session = Depends(get_db),
-    current_user: dict = Depends(get_current_user)
+    current_user: dict = Depends(require_roles(["admin", "manager"]))
 ):
     """Generate and stream Indian GST Tax Invoice PDF with Anishka letterhead."""
     inv = db.query(Invoice).filter(Invoice.id == invoice_id).first()
@@ -5719,11 +6455,25 @@ async def api_create_user(
         target_id=clean_uname,
         details=f"Created user {clean_uname} with role {req.role}."
     ))
+    ticket = create_activity_ticket(
+        db,
+        actor_username=current_user["username"],
+        actor_role=current_user.get("role", "admin"),
+        action_type="USER_CHANGE",
+        entity_type="USER",
+        entity_ref=clean_uname,
+        summary=f"{current_user['username']} created user {clean_uname} ({req.role})",
+        status="DONE",
+        meta={"username": clean_uname, "role": req.role, "op": "create"},
+    )
     db.commit()
     db.refresh(new_user)
+    db.refresh(ticket)
+    await broadcast_ticket_event(manager, "created", ticket)
 
     return {
         "status": "success",
+        "ticket_no": ticket.ticket_no,
         "id": new_user.id,
         "username": new_user.username,
         "role": new_user.role,
@@ -5772,10 +6522,24 @@ async def api_update_user(
         target_id=user.username,
         details=f"Updated settings for user {user.username}."
     ))
+    ticket = create_activity_ticket(
+        db,
+        actor_username=current_user["username"],
+        actor_role=current_user.get("role", "admin"),
+        action_type="USER_CHANGE",
+        entity_type="USER",
+        entity_ref=user.username,
+        summary=f"{current_user['username']} updated user {user.username}",
+        status="DONE",
+        meta={"username": user.username, "role": user.role, "is_active": user.is_active, "op": "update"},
+    )
     db.commit()
+    db.refresh(ticket)
+    await broadcast_ticket_event(manager, "created", ticket)
 
     return {
         "status": "success",
+        "ticket_no": ticket.ticket_no,
         "id": user.id,
         "username": user.username,
         "role": user.role,
@@ -5807,14 +6571,27 @@ async def api_delete_user(
         target_id=user.username,
         details=f"Deactivated account {user.username}."
     ))
+    ticket = create_activity_ticket(
+        db,
+        actor_username=current_user["username"],
+        actor_role=current_user.get("role", "admin"),
+        action_type="USER_CHANGE",
+        entity_type="USER",
+        entity_ref=user.username,
+        summary=f"{current_user['username']} deactivated user {user.username}",
+        status="DONE",
+        meta={"username": user.username, "op": "deactivate"},
+    )
     db.commit()
+    db.refresh(ticket)
+    await broadcast_ticket_event(manager, "created", ticket)
 
-    return {"status": "success", "message": f"User {user.username} deactivated."}
+    return {"status": "success", "ticket_no": ticket.ticket_no, "message": f"User {user.username} deactivated."}
 
 
 # --- 3. Data Import Wizard Endpoints (Admin & Manager) ---
 
-@app.get("/api/import/template")
+@app.get("/api/import/template", dependencies=[Depends(require_roles(["admin", "manager"]))])
 async def api_download_import_template(
     type: str = "items",
     format: str = "csv"
@@ -5937,7 +6714,21 @@ async def api_create_backup(
             target_id=res["filename"],
             details=f"Created {res['db_type']} backup {res['filename']} ({res['size_kb']} KB)."
         ))
+        ticket = create_activity_ticket(
+            db,
+            actor_username=current_user["username"],
+            actor_role=current_user.get("role", "admin"),
+            action_type="BACKUP",
+            entity_type="BACKUP",
+            entity_ref=res["filename"],
+            summary=f"{current_user['username']} created backup {res['filename']} ({res['size_kb']} KB)",
+            status="DONE",
+            meta={"filename": res["filename"], "size_kb": res["size_kb"], "op": "create"},
+        )
         db.commit()
+        db.refresh(ticket)
+        await broadcast_ticket_event(manager, "created", ticket)
+        res["ticket_no"] = ticket.ticket_no
         return res
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Backup generation failed: {e}")
@@ -5976,7 +6767,21 @@ async def api_restore_backup(
             target_id=safe_name,
             details=f"Restored database from {safe_name}. Pre-restore snapshot: {res.get('safety_snapshot')}."
         ))
+        ticket = create_activity_ticket(
+            db,
+            actor_username=current_user["username"],
+            actor_role=current_user.get("role", "admin"),
+            action_type="BACKUP",
+            entity_type="BACKUP",
+            entity_ref=safe_name,
+            summary=f"{current_user['username']} restored database from {safe_name}",
+            status="DONE",
+            meta={"filename": safe_name, "op": "restore"},
+        )
         db.commit()
+        db.refresh(ticket)
+        await broadcast_ticket_event(manager, "created", ticket)
+        res["ticket_no"] = ticket.ticket_no
         return res
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Restore operation failed: {e}")
@@ -6086,3 +6891,542 @@ async def api_unit_economics(payload: Optional[UnitEconomicsPayload] = None):
     """Calculate unit economics, contribution margins, and break-even customer count."""
     data = payload.model_dump(exclude_unset=True) if payload else {}
     return calculate_unit_economics(data)
+
+
+# ─── Activity Tickets & Approval Queue API ────────────────────────────
+
+class TicketDecisionRequest(BaseModel):
+    reason: Optional[str] = None
+    notes: Optional[str] = None
+
+
+@app.get("/api/activity")
+async def list_activity_tickets(
+    role: Optional[str] = None,
+    user: Optional[str] = None,
+    entity_type: Optional[str] = None,
+    status: Optional[str] = None,
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+    q: Optional[str] = None,
+    limit: int = 50,
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
+    """List activity tickets with role-based visibility and filters."""
+    caller_role = current_user.get("role", "storekeeper")
+    caller_user = current_user.get("username", "storekeeper")
+
+    query = db.query(ActivityTicket)
+    if caller_role == "storekeeper":
+        query = query.filter(ActivityTicket.actor_username == caller_user)
+    elif caller_role == "manager":
+        query = query.filter(
+            (ActivityTicket.actor_role == "storekeeper") |
+            (ActivityTicket.actor_username == caller_user)
+        )
+
+    if role and role != "all":
+        query = query.filter(ActivityTicket.actor_role == role.lower())
+    if user and user != "all":
+        query = query.filter(ActivityTicket.actor_username == user)
+    if entity_type and entity_type != "all":
+        query = query.filter(ActivityTicket.entity_type == entity_type.upper())
+    if status and status != "all":
+        query = query.filter(ActivityTicket.status == status.upper())
+    if start_date:
+        query = query.filter(ActivityTicket.created_at >= start_date)
+    if end_date:
+        query = query.filter(ActivityTicket.created_at <= f"{end_date}T23:59:59")
+    if q:
+        q_fmt = f"%{q.strip().lower()}%"
+        query = query.filter(
+            (func.lower(ActivityTicket.ticket_no).like(q_fmt)) |
+            (func.lower(ActivityTicket.summary).like(q_fmt)) |
+            (func.lower(ActivityTicket.entity_ref).like(q_fmt)) |
+            (func.lower(ActivityTicket.actor_username).like(q_fmt))
+        )
+
+    rows = query.order_by(ActivityTicket.id.desc()).limit(min(limit, 200)).all()
+    return [ticket_to_dict(r) for r in rows]
+
+
+@app.get("/api/activity/{ticket_no}")
+async def get_activity_ticket_chain(
+    ticket_no: str,
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
+    """Return a ticket and its full linked chain as a chronological timeline."""
+    clean_no = ticket_no.strip().upper()
+    target = db.query(ActivityTicket).filter(ActivityTicket.ticket_no == clean_no).first()
+    if not target:
+        raise HTTPException(status_code=404, detail=f"Ticket '{clean_no}' not found.")
+
+    caller_role = current_user.get("role", "storekeeper")
+    caller_user = current_user.get("username", "storekeeper")
+    chain = get_ticket_chain(db, clean_no)
+
+    if caller_role == "storekeeper":
+        if not any(t.actor_username == caller_user for t in chain):
+            raise HTTPException(status_code=403, detail="Storekeeper can only view own ticket chains.")
+    elif caller_role == "manager":
+        if not any(t.actor_role == "storekeeper" or t.actor_username == caller_user for t in chain):
+            raise HTTPException(status_code=403, detail="Manager cannot view admin-only ticket chains.")
+
+    return {
+        "ticket": ticket_to_dict(target),
+        "chain": [ticket_to_dict(t) for t in chain],
+    }
+
+
+@app.post("/api/activity/{ticket_no}/approve")
+async def approve_activity_ticket(
+    ticket_no: str,
+    req: Optional[TicketDecisionRequest] = None,
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(require_roles(["admin", "manager"])),
+):
+    """Approve a PENDING_APPROVAL ticket (e.g., storekeeper stock adjustment or large stock out)."""
+    clean_no = ticket_no.strip().upper()
+    ticket = db.query(ActivityTicket).filter(ActivityTicket.ticket_no == clean_no).first()
+    if not ticket:
+        raise HTTPException(status_code=404, detail=f"Ticket '{clean_no}' not found.")
+    if ticket.status != "PENDING_APPROVAL":
+        raise HTTPException(status_code=400, detail=f"Ticket '{clean_no}' is not pending approval (status: {ticket.status}).")
+
+    meta = {}
+    if ticket.meta_json:
+        try:
+            meta = json.loads(ticket.meta_json)
+        except Exception:
+            meta = {}
+
+    now_iso = datetime.datetime.now().isoformat(timespec="seconds")
+    now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
+
+    if ticket.action_type == "STOCK_ADJUST":
+        item = db.query(Inventory).filter(Inventory.id == meta.get("item_id")).first()
+        if not item and meta.get("sku"):
+            item = db.query(Inventory).filter(Inventory.sku == meta.get("sku")).first()
+        if not item:
+            raise HTTPException(status_code=404, detail="Referenced inventory item not found.")
+
+        qty_change = int(meta.get("quantity_change", 0))
+        new_qty = item.quantity + qty_change
+        if new_qty < 0:
+            raise HTTPException(status_code=400, detail="Stock quantity cannot be negative.")
+        prev_qty = item.quantity
+        item.quantity = new_qty
+        item.last_updated = now_iso
+
+        movement = StockMovement(
+            item_id=item.id,
+            type="ADJUST",
+            quantity=abs(qty_change),
+            reference=meta.get("reference") or f"Ticket {ticket.ticket_no}",
+            party=meta.get("destination") or "Central Store",
+            performed_by=f"{ticket.actor_username} (approved by {current_user['username']})",
+            timestamp=now_str,
+            balance_after=new_qty,
+            client_id=meta.get("client_id"),
+        )
+        db.add(movement)
+        db.add(AuditLog(
+            timestamp=datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            action="STOCK_ADJUSTED",
+            user=current_user["username"],
+            target_id=item.sku,
+            details=f"Approved {ticket.ticket_no}: {item.sku} {prev_qty} -> {new_qty}. Reason: {meta.get('reason', '')}",
+        ))
+        await trigger_replenishment_events([item.id], db, user=current_user["username"])
+        await manager.broadcast({
+            "type": "new_stock_movement",
+            "data": {
+                "sku": item.sku, "item_name": item.name, "type": "ADJUSTMENT",
+                "quantity": abs(qty_change), "destination": meta.get("destination"),
+                "remaining": new_qty, "timestamp": now_str,
+            },
+        })
+
+    elif ticket.action_type == "STOCK_OUT":
+        item = db.query(Inventory).filter(Inventory.id == meta.get("item_id")).first()
+        if not item and meta.get("sku"):
+            item = db.query(Inventory).filter(Inventory.sku == meta.get("sku")).first()
+        if not item:
+            raise HTTPException(status_code=404, detail="Referenced inventory item not found.")
+
+        qty = int(meta.get("quantity", 0))
+        if item.quantity < qty:
+            raise HTTPException(status_code=400, detail=f"Insufficient stock. Available: {item.quantity}, requested: {qty}")
+        item.quantity -= qty
+        item.last_updated = now_iso
+
+        movement = StockMovement(
+            item_id=item.id,
+            type="OUT",
+            quantity=qty,
+            reference=meta.get("invoice_no") or f"Ticket {ticket.ticket_no}",
+            party=meta.get("customer") or "Welding Line",
+            performed_by=f"{ticket.actor_username} (approved by {current_user['username']})",
+            timestamp=now_str,
+            balance_after=item.quantity,
+            client_id=meta.get("client_id"),
+        )
+        db.add(movement)
+        db.add(AuditLog(
+            timestamp=datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            action="STOCK_OUT",
+            user=current_user["username"],
+            target_id=item.sku,
+            details=f"Approved {ticket.ticket_no}: dispatched {qty} units of {item.sku}. Balance: {item.quantity}.",
+        ))
+        await trigger_replenishment_events([item.id], db, user=current_user["username"])
+        await manager.broadcast({
+            "type": "new_stock_movement",
+            "data": {
+                "sku": item.sku, "item_name": item.name, "type": "OUTWARD",
+                "quantity": qty, "destination": meta.get("customer") or "Welding Line",
+                "remaining": item.quantity, "timestamp": now_str,
+            },
+        })
+
+    ticket.status = "APPROVED"
+    ticket.approver_username = current_user["username"]
+    ticket.approved_at = now_iso
+
+    approval_ticket = create_activity_ticket(
+        db,
+        actor_username=current_user["username"],
+        actor_role=current_user.get("role", "manager"),
+        action_type=f"{ticket.action_type}_APPROVED",
+        entity_type=ticket.entity_type,
+        entity_ref=ticket.entity_ref,
+        summary=f"{current_user['username']} approved {ticket.ticket_no} ({ticket.entity_ref})",
+        status="APPROVED",
+        parent_ticket_no=ticket.ticket_no,
+        approver_username=current_user["username"],
+        approved_at=now_iso,
+        meta={"approved_ticket_no": ticket.ticket_no, "notes": req.notes if req else None},
+    )
+    db.commit()
+    db.refresh(ticket)
+    db.refresh(approval_ticket)
+
+    await broadcast_ticket_event(manager, "updated", ticket)
+    await broadcast_ticket_event(manager, "created", approval_ticket)
+    stats = _compute_stats(db)
+    await manager.broadcast({"type": "stats_update", "data": stats})
+
+    return {
+        "status": "APPROVED",
+        "ticket": ticket_to_dict(ticket),
+        "approval_ticket": ticket_to_dict(approval_ticket),
+    }
+
+
+@app.post("/api/activity/{ticket_no}/reject")
+async def reject_activity_ticket(
+    ticket_no: str,
+    req: Optional[TicketDecisionRequest] = None,
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(require_roles(["admin", "manager"])),
+):
+    """Reject a PENDING_APPROVAL ticket, leaving stock unchanged."""
+    clean_no = ticket_no.strip().upper()
+    ticket = db.query(ActivityTicket).filter(ActivityTicket.ticket_no == clean_no).first()
+    if not ticket:
+        raise HTTPException(status_code=404, detail=f"Ticket '{clean_no}' not found.")
+    if ticket.status != "PENDING_APPROVAL":
+        raise HTTPException(status_code=400, detail=f"Ticket '{clean_no}' is not pending approval (status: {ticket.status}).")
+
+    now_iso = datetime.datetime.now().isoformat(timespec="seconds")
+    reason = (req.reason or req.notes) if req else "Rejected by manager"
+    ticket.status = "REJECTED"
+    ticket.approver_username = current_user["username"]
+    ticket.approved_at = now_iso
+
+    db.add(AuditLog(
+        timestamp=datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        action="TICKET_REJECTED",
+        user=current_user["username"],
+        target_id=ticket.ticket_no,
+        details=f"Rejected {ticket.ticket_no} ({ticket.entity_ref}). Reason: {reason}",
+    ))
+    rejection_ticket = create_activity_ticket(
+        db,
+        actor_username=current_user["username"],
+        actor_role=current_user.get("role", "manager"),
+        action_type=f"{ticket.action_type}_REJECTED",
+        entity_type=ticket.entity_type,
+        entity_ref=ticket.entity_ref,
+        summary=f"{current_user['username']} rejected {ticket.ticket_no}: {reason}",
+        status="REJECTED",
+        parent_ticket_no=ticket.ticket_no,
+        approver_username=current_user["username"],
+        approved_at=now_iso,
+        meta={"rejected_ticket_no": ticket.ticket_no, "reason": reason},
+    )
+    db.commit()
+    db.refresh(ticket)
+    db.refresh(rejection_ticket)
+
+    await broadcast_ticket_event(manager, "updated", ticket)
+    await broadcast_ticket_event(manager, "created", rejection_ticket)
+
+    return {
+        "status": "REJECTED",
+        "ticket": ticket_to_dict(ticket),
+        "rejection_ticket": ticket_to_dict(rejection_ticket),
+    }
+
+
+@app.get("/api/security/overview", dependencies=[Depends(require_roles(["admin"]))])
+async def get_security_overview(db: Session = Depends(get_db)):
+    """Admin-only security summary: failed logins, locked accounts, recent auth events."""
+    users = db.query(UserRole).all()
+    now_iso = datetime.datetime.now().isoformat()
+    locked_accounts = [
+        {"username": u.username, "role": u.role, "locked_until": u.locked_until, "failed_attempts": u.failed_attempts or 0}
+        for u in users
+        if (u.locked_until and u.locked_until > now_iso) or (u.failed_attempts or 0) > 0
+    ]
+    failed_events = (
+        db.query(AuditLog)
+        .filter(AuditLog.action.in_(["LOGIN_FAILED", "LOGIN_LOCKED", "ACCOUNT_LOCKED"]))
+        .order_by(AuditLog.id.desc())
+        .limit(20)
+        .all()
+    )
+    return {
+        "locked_count": len([u for u in users if u.locked_until and u.locked_until > now_iso]),
+        "flagged_accounts": locked_accounts,
+        "recent_failed_logins": [
+            {"id": e.id, "timestamp": e.timestamp, "action": e.action, "user": e.user, "details": e.details}
+            for e in failed_events
+        ],
+    }
+
+
+# ─── Dataset Registry, Upload Wizard & Overview API ───────────────────
+
+@app.get("/api/datasets/overview")
+async def api_dataset_overview(
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
+    """Dataset summary visible to all roles (financial stock value stripped for storekeeper)."""
+    ov = get_dataset_overview(db)
+    if current_user.get("role") == "storekeeper":
+        ov = dict(ov)
+        ov.pop("total_stock_value", None)
+    return ov
+
+
+@app.get("/api/datasets", dependencies=[Depends(require_roles(["admin"]))])
+async def api_list_datasets(db: Session = Depends(get_db)):
+    """List dataset upload history (admin only)."""
+    rows = db.query(Dataset).order_by(Dataset.id.desc()).limit(50).all()
+    return [dataset_to_dict(r) for r in rows]
+
+
+@app.get("/api/datasets/template", dependencies=[Depends(require_roles(["admin"]))])
+async def api_download_dataset_template(
+    type: str = "items",
+    format: str = "xlsx",
+):
+    """Download CSV or multi-sheet XLSX template with sample row + Column Guide."""
+    try:
+        content, filename, media_type = generate_dataset_template(type, format)
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+    return Response(
+        content=content,
+        media_type=media_type,
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@app.post("/api/datasets/dry-run", dependencies=[Depends(require_roles(["admin"]))])
+async def api_dataset_dry_run(
+    files: List[UploadFile] = File(...),
+    mode: str = Form("REPLACE"),
+    mapping_overrides: Optional[str] = Form(None),
+    table_overrides: Optional[str] = Form(None),
+    db: Session = Depends(get_db),
+):
+    """Validate uploaded CSV/XLSX/XLS files and return QA report, mapping, and MERGE diff without saving."""
+    if not files:
+        raise HTTPException(status_code=400, detail="No files uploaded.")
+    file_tuples = []
+    for f in files:
+        b = await f.read()
+        file_tuples.append((f.filename or "upload.csv", b))
+
+    try:
+        mp_ov = json.loads(mapping_overrides) if mapping_overrides else None
+        tb_ov = json.loads(table_overrides) if table_overrides else None
+        res = dry_run_dataset(db, file_tuples, mode=mode, mapping_overrides=mp_ov, table_overrides=tb_ov)
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Failed to parse uploaded dataset: {e}")
+
+    res.pop("_valid_tables", None)
+    return res
+
+
+@app.post("/api/datasets/skipped-csv", dependencies=[Depends(require_roles(["admin"]))])
+async def api_dataset_skipped_csv(payload: dict):
+    """Download skipped rows from a dry-run QA report as CSV."""
+    rows = payload.get("skipped_rows") or []
+    csv_text = skipped_rows_to_csv(rows)
+    return Response(
+        content=csv_text,
+        media_type="text/csv",
+        headers={"Content-Disposition": 'attachment; filename="skipped_rows_report.csv"'},
+    )
+
+
+@app.post("/api/datasets/apply")
+async def api_dataset_apply(
+    files: List[UploadFile] = File(...),
+    dataset_name: str = Form(...),
+    mode: str = Form("REPLACE"),
+    confirm_name: Optional[str] = Form(None),
+    mapping_overrides: Optional[str] = Form(None),
+    table_overrides: Optional[str] = Form(None),
+    simulate_failure: bool = Form(False),
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(require_roles(["admin"])),
+):
+    """Backup DB and atomically apply uploaded dataset in REPLACE or MERGE mode (admin only)."""
+    if not files:
+        raise HTTPException(status_code=400, detail="No files uploaded.")
+    file_tuples = []
+    for f in files:
+        b = await f.read()
+        file_tuples.append((f.filename or "upload.csv", b))
+
+    try:
+        mp_ov = json.loads(mapping_overrides) if mapping_overrides else None
+        tb_ov = json.loads(table_overrides) if table_overrides else None
+        res = apply_dataset(
+            db,
+            dataset_name=dataset_name,
+            files=file_tuples,
+            mode=mode,
+            confirm_name=confirm_name,
+            mapping_overrides=mp_ov,
+            table_overrides=tb_ov,
+            actor_username=current_user["username"],
+            simulate_failure=simulate_failure,
+        )
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Dataset apply failed and was rolled back: {e}")
+
+    await broadcast_ticket_event(manager, "created", res["ticket"])
+    await manager.broadcast({
+        "type": "dataset_updated",
+        "data": res["dataset"],
+        "toast": f"Dataset switched to '{res['dataset']['name']}' ({res['dataset']['row_counts'].get('items', 0)} items)",
+    })
+    stats = _compute_stats(db)
+    await manager.broadcast({"type": "stats_update", "data": stats})
+
+    return {
+        "status": "success",
+        "dataset": res["dataset"],
+        "ticket_no": res["ticket"].ticket_no,
+        "backup_filename": res["backup_filename"],
+        "recompute_job_id": res["recompute_job_id"],
+        "has_movement_history": res["has_movement_history"],
+    }
+
+
+@app.get("/api/datasets/recompute/{job_id}", dependencies=[Depends(get_current_user)])
+async def api_dataset_recompute_status(job_id: str):
+    """Poll background recomputation progress after dataset apply."""
+    return get_recompute_job_status(job_id)
+
+
+@app.post("/api/datasets/{dataset_id}/restore")
+async def api_dataset_restore(
+    dataset_id: int,
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(require_roles(["admin"])),
+):
+    """Undo/restore pre-import database snapshot for a dataset upload (admin only)."""
+    try:
+        res = restore_previous_dataset(db, dataset_id, actor_username=current_user["username"])
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+    await manager.broadcast({"type": "dataset_updated", "data": res, "toast": "Previous dataset restored."})
+    return res
+
+
+@app.post("/api/datasets/reset-demo")
+async def api_dataset_reset_demo(
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(require_roles(["admin"])),
+):
+    """Take a backup first, then reset database to the built-in Anishka demo dataset (admin only)."""
+    from backup_manager import create_backup
+    from seed_data import seed_database
+    backup = create_backup(tag="pre_demo_reset")
+    seed_database(db)
+    for old_ds in db.query(Dataset).filter(Dataset.status == "ACTIVE").all():
+        old_ds.status = "ARCHIVED"
+    now_iso = datetime.datetime.now().isoformat(timespec="seconds")
+    counts = {
+        "items": db.query(Inventory).filter(Inventory.is_active == True).count(),
+        "suppliers": db.query(Vendor).count(),
+        "customers": db.query(Customer).count(),
+        "movements": db.query(StockMovement).count(),
+        "purchase_orders": db.query(Procurement).count(),
+    }
+    ds = Dataset(
+        name="Anishka Demo Welding Catalog",
+        uploaded_by=current_user["username"],
+        uploaded_at=now_iso,
+        source_files=json.dumps(["seed_data.py"]),
+        row_counts_json=json.dumps(counts),
+        quality_score=100.0,
+        mode="SEED",
+        status="ACTIVE",
+        mapping_json=json.dumps({}),
+        is_synthetic=True,
+        backup_filename=backup["filename"],
+    )
+    db.add(ds)
+    ticket = create_activity_ticket(
+        db,
+        actor_username=current_user["username"],
+        actor_role="admin",
+        action_type="DATASET_RESET",
+        entity_type="DATASET",
+        entity_ref=ds.name,
+        summary=f"{current_user['username']} reset dataset to demo catalog",
+        status="DONE",
+        commit=True,
+    )
+    await broadcast_ticket_event(manager, "created", ticket)
+    await manager.broadcast({"type": "dataset_updated", "data": dataset_to_dict(ds), "toast": "Reset to Anishka Demo dataset."})
+    return {"status": "success", "dataset": dataset_to_dict(ds), "backup_filename": backup["filename"], "ticket_no": ticket.ticket_no}
+
+
+@app.post("/api/datasets/generate-synthetic-history")
+async def api_dataset_generate_synthetic_history(
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(require_roles(["admin"])),
+):
+    """Explicitly generate synthetic movement history when an uploaded dataset has none (admin only)."""
+    res = seed_twelve_month_analytics_history(db)
+    active = db.query(Dataset).filter(Dataset.status == "ACTIVE").order_by(Dataset.id.desc()).first()
+    if active:
+        active.is_synthetic = True
+        db.commit()
+    await manager.broadcast({"type": "dataset_updated", "data": res})
+    return res

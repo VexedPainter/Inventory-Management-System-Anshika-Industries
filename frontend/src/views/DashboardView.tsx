@@ -35,11 +35,15 @@ import { useOrb } from '../context/OrbContext';
 import { CountUp } from '../components/CountUp';
 import { Reveal } from '../components/Reveal';
 import { Skeleton, StatCardSkeleton, ChartCardSkeleton } from '../components/Skeleton';
+import { WarehouseDeskView } from './WarehouseDeskView';
+import { OperationsDeskView } from './OperationsDeskView';
+import { ControlRoomView } from './ControlRoomView';
 
 interface DashboardProps {
   onNavigateTab: (tab: any) => void;
   onOpenCopilot: (initialQuery?: string) => void;
   onOpenQuickPO?: (item?: any) => void;
+  onOpenTicket?: (ticketNo: string) => void;
 }
 
 const CustomChartTooltip = ({ active, payload, label }: any) => {
@@ -64,6 +68,22 @@ const CustomChartTooltip = ({ active, payload, label }: any) => {
 };
 
 export const DashboardView: React.FC<DashboardProps> = ({
+  onNavigateTab,
+  onOpenTicket = () => {},
+}) => {
+  const { user } = useAuth();
+  const role = user?.role || 'storekeeper';
+
+  if (role === 'storekeeper') {
+    return <WarehouseDeskView onNavigateTab={onNavigateTab} onOpenTicket={onOpenTicket} />;
+  }
+  if (role === 'manager') {
+    return <OperationsDeskView onNavigateTab={onNavigateTab} onOpenTicket={onOpenTicket} />;
+  }
+  return <ControlRoomView onNavigateTab={onNavigateTab} onOpenTicket={onOpenTicket} />;
+};
+
+export const ExecutiveDashboardView: React.FC<DashboardProps> = ({
   onNavigateTab,
   onOpenCopilot,
   onOpenQuickPO,

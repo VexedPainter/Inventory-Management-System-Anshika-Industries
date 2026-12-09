@@ -7,6 +7,7 @@ import { Sidebar, TabKey } from './components/Sidebar';
 import { TopBar } from './components/TopBar';
 import { FloatingAniOrb } from './components/FloatingAniOrb';
 import { DownloadToast } from './components/DownloadToast';
+import { TicketTimelineDrawer } from './components/TicketTimelineDrawer';
 import { AskAniPanel } from './views/AskAniPanel';
 import { LoginView } from './views/LoginView';
 import { ForcedPasswordModal } from './components/ForcedPasswordModal';
@@ -28,6 +29,8 @@ const AuditView = lazy(() => import('./views/AuditView').then(m => ({ default: m
 const UsersView = lazy(() => import('./views/UsersView').then(m => ({ default: m.UsersView })));
 const SettingsView = lazy(() => import('./views/SettingsView').then(m => ({ default: m.SettingsView })));
 const BusinessImpactView = lazy(() => import('./views/BusinessImpactView').then(m => ({ default: m.BusinessImpactView })));
+const DatasetOverviewView = lazy(() => import('./views/DatasetOverviewView').then(m => ({ default: m.DatasetOverviewView })));
+const HelpGlossaryView = lazy(() => import('./views/HelpGlossaryView').then(m => ({ default: m.HelpGlossaryView })));
 const DevMotionView = lazy(() => import('./views/DevMotionView').then(m => ({ default: m.DevMotionView })));
 
 const queryClient = new QueryClient({
@@ -56,7 +59,8 @@ const RouteFallback: React.FC = () => (
 );
 
 const MainShell: React.FC = () => {
-  const { user, showForcedPasswordModal } = useAuth();
+  const { user, token } = useAuth();
+  const [activeTicketNo, setActiveTicketNo] = useState<string | null>(null);
   const {
     isChatOpen,
     chatQuery,
@@ -93,12 +97,65 @@ const MainShell: React.FC = () => {
     }
   }, [activeTab, notifyPageChange]);
 
+  // Real-time WebSocket subscription for activity tickets & live feed updates
+  useEffect(() => {
+    if (!user || typeof window === 'undefined' || typeof WebSocket === 'undefined') return;
+    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const wsUrl = `${proto}//${window.location.host}/ws${token ? `?token=${encodeURIComponent(token)}` : ''}`;
+    let ws: WebSocket | null = null;
+    let closed = false;
+    try {
+      ws = new WebSocket(wsUrl);
+      ws.onmessage = (evt) => {
+        try {
+          const msg = JSON.parse(evt.data);
+          if (msg?.type === 'activity_ticket') {
+            queryClient.invalidateQueries({ queryKey: ['activity-tickets'] });
+            queryClient.invalidateQueries({ queryKey: ['ops-dashboard'] });
+            queryClient.invalidateQueries({ queryKey: ['admin-security'] });
+            if (msg.toast && (user.role === 'manager' || user.role === 'admin')) {
+              window.dispatchEvent(
+                new CustomEvent('download-toast', { detail: { msg: msg.toast, type: 'success' } })
+              );
+            }
+          } else if (msg?.type === 'dataset_updated') {
+            queryClient.invalidateQueries();
+            if (msg.toast) {
+              window.dispatchEvent(
+                new CustomEvent('download-toast', { detail: { msg: msg.toast, type: 'info' } })
+              );
+            }
+          }
+        } catch {
+          // ignore malformed ws frame
+        }
+      };
+    } catch {
+      // ignore ws connection errors in restricted environments
+    }
+    return () => {
+      closed = true;
+      if (ws && !closed) ws.close();
+      else if (ws) ws.close();
+    };
+  }, [user, token]);
+
   if (!user) {
     return <LoginView />;
   }
 
   const role = user.role || 'storekeeper';
   const mustChangePwd = false;
+  const storekeeperBlockedTabs: TabKey[] = [
+    'customers', 'suppliers', 'reports', 'analytics', 'ai-copilot', 'audit', 'users', 'business-impact', 'settings',
+  ];
+  const managerBlockedTabs: TabKey[] = ['users', 'settings'];
+  const effectiveTab: TabKey =
+    role === 'storekeeper' && storekeeperBlockedTabs.includes(activeTab)
+      ? 'dashboard'
+      : role === 'manager' && managerBlockedTabs.includes(activeTab)
+      ? 'dashboard'
+      : activeTab;
 
   return (
     <div className="min-h-screen bg-canvas-light dark:bg-canvas-dark text-ink-light dark:text-ink-dark transition-colors duration-300 relative overflow-x-hidden">
@@ -107,9 +164,9 @@ const MainShell: React.FC = () => {
 
       {/* Navigation: Desktop left slim bar + Mobile bottom tab bar */}
       <Sidebar
-        activeTab={activeTab}
+        activeTab={effectiveTab}
         onTabChange={(tab) => setActiveTab(tab)}
-        onOpenSettings={() => setActiveTab('settings')}
+        onOpenSettings={role === 'admin' ? () => setActiveTab('settings') : undefined}
       />
 
       {/* Main Content Area (Fluid responsive: 390, 768, 1024, 1440) */}
@@ -123,17 +180,18 @@ const MainShell: React.FC = () => {
         <div className="max-w-[1480px] w-full mx-auto space-y-6">
           {/* Top Bar (Search, Role indicator, Quick Actions, Ask Ani pill) */}
           <TopBar
-            activeTab={activeTab}
+            activeTab={effectiveTab}
             onNavigateTab={(tab) => setActiveTab(tab)}
             onAskAni={(q) => openChat(q)}
+            onOpenTicket={(t) => setActiveTicketNo(t)}
           />
 
           {/* Page Route View with Motion Transitions and Code-Split Suspense */}
           <AnimatePresence mode="wait">
             <motion.main
-              key={activeTab}
+              key={effectiveTab}
               role="main"
-              aria-label={`${activeTab} view`}
+              aria-label={`${effectiveTab} view`}
               initial={shouldReduceMotion ? { opacity: 0 } : { opacity: 0, y: 16, filter: 'blur(6px)' }}
               animate={shouldReduceMotion ? { opacity: 1 } : { opacity: 1, y: 0, filter: 'blur(0px)' }}
               exit={shouldReduceMotion ? { opacity: 0 } : { opacity: 0, filter: 'blur(6px)' }}
@@ -141,40 +199,45 @@ const MainShell: React.FC = () => {
               className="w-full"
             >
               <Suspense fallback={<RouteFallback />}>
-                {activeTab === 'dashboard' && (
+                {effectiveTab === 'dashboard' && (
                   <DashboardView
                     onNavigateTab={(t) => setActiveTab(t)}
                     onOpenCopilot={(q) => openChat(q)}
+                    onOpenTicket={(t) => setActiveTicketNo(t)}
                   />
                 )}
 
-                {activeTab === 'inventory' && <InventoryCatalogView />}
+                {effectiveTab === 'inventory' && <InventoryCatalogView />}
 
-                {activeTab === 'movements' && <MovementsView />}
+                {effectiveTab === 'movements' && <MovementsView />}
 
-                {activeTab === 'procurement' && <ProcurementView />}
+                {effectiveTab === 'procurement' && <ProcurementView />}
 
-                {activeTab === 'sales' && <SalesView />}
+                {effectiveTab === 'sales' && <SalesView />}
 
-                {activeTab === 'customers' && <CustomersView />}
+                {effectiveTab === 'customers' && (role === 'admin' || role === 'manager') && <CustomersView />}
 
-                {activeTab === 'suppliers' && <SuppliersView />}
+                {effectiveTab === 'suppliers' && (role === 'admin' || role === 'manager') && <SuppliersView />}
 
-                {activeTab === 'reports' && <ReportsView />}
+                {effectiveTab === 'reports' && (role === 'admin' || role === 'manager') && <ReportsView />}
 
-                {activeTab === 'analytics' && <AnalyticsView />}
+                {effectiveTab === 'analytics' && (role === 'admin' || role === 'manager') && <AnalyticsView />}
 
-                {activeTab === 'ai-copilot' && <AiCopilotPageView />}
+                {effectiveTab === 'ai-copilot' && (role === 'admin' || role === 'manager') && <AiCopilotPageView />}
 
-                {activeTab === 'audit' && (role === 'admin' || role === 'manager') && <AuditView />}
+                {effectiveTab === 'audit' && (role === 'admin' || role === 'manager') && <AuditView />}
 
-                {activeTab === 'users' && role === 'admin' && <UsersView />}
+                {effectiveTab === 'users' && role === 'admin' && <UsersView />}
 
-                {activeTab === 'business-impact' && (role === 'admin' || role === 'manager') && <BusinessImpactView />}
+                {effectiveTab === 'business-impact' && (role === 'admin' || role === 'manager') && <BusinessImpactView />}
 
-                {activeTab === 'settings' && <SettingsView />}
+                {effectiveTab === 'settings' && role === 'admin' && <SettingsView />}
 
-                {activeTab === 'dev-motion' && <DevMotionView />}
+                {effectiveTab === 'datasets' && <DatasetOverviewView onNavigateTab={(t) => setActiveTab(t)} />}
+
+                {effectiveTab === 'help-glossary' && <HelpGlossaryView />}
+
+                {effectiveTab === 'dev-motion' && role === 'admin' && <DevMotionView />}
               </Suspense>
             </motion.main>
           </AnimatePresence>
@@ -197,18 +260,27 @@ const MainShell: React.FC = () => {
         </footer>
       </motion.div>
 
-      {/* Floating Animated Ani Orb Director */}
-      <FloatingAniOrb />
+      {/* Floating Animated Ani Orb Director (Manager/Admin only) */}
+      {role !== 'storekeeper' && <FloatingAniOrb />}
 
-      {/* Download Toast Notifications */}
+      {/* Download & Ticket Toast Notifications */}
       <DownloadToast />
 
-      {/* Sliding Glass Ask Ani Chat Panel */}
-      <AskAniPanel
-        isOpen={isChatOpen}
-        onClose={closeChat}
-        initialQuery={chatQuery}
+      {/* Ticket Timeline Drawer */}
+      <TicketTimelineDrawer
+        ticketNo={activeTicketNo}
+        onClose={() => setActiveTicketNo(null)}
+        onNavigateTab={(t) => setActiveTab(t)}
       />
+
+      {/* Sliding Glass Ask Ani Chat Panel */}
+      {role !== 'storekeeper' && (
+        <AskAniPanel
+          isOpen={isChatOpen}
+          onClose={closeChat}
+          initialQuery={chatQuery}
+        />
+      )}
     </div>
   );
 };

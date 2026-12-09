@@ -20,6 +20,8 @@ import {
 } from 'lucide-react';
 import { apiFetch, downloadFile } from '../api/client';
 import { useAuth } from '../context/AuthContext';
+import { InfoPopover } from '../components/InfoPopover';
+import { DatasetUploadWizard } from '../components/DatasetUploadWizard';
 
 export const SettingsView: React.FC = () => {
   const queryClient = useQueryClient();
@@ -28,6 +30,13 @@ export const SettingsView: React.FC = () => {
   const isManagerOrAdmin = user?.role === 'admin' || user?.role === 'manager';
 
   const [toast, setToast] = useState<string | null>(null);
+  const [thresholdDraft, setThresholdDraft] = useState<{
+    critical_ratio_pct?: string;
+    dead_stock_days?: string;
+    auto_approve_limit?: string;
+    auto_approve_min_supplier_rating?: string;
+    stock_out_approval_limit?: string;
+  }>({});
 
   const showToast = (msg: string) => {
     setToast(msg);
@@ -205,7 +214,9 @@ export const SettingsView: React.FC = () => {
           <div className="space-y-4 text-sm">
             <div className="flex items-center justify-between">
               <div>
-                <p className="font-medium text-ink dark:text-white">Auto-Reorder Engine</p>
+                <p className="font-medium text-ink dark:text-white flex items-center gap-1.5">
+                  Auto-Reorder Engine <InfoPopover termKey="automation_status" settings={autoSettings} />
+                </p>
                 <p className="text-xs text-muted">Automatically draft purchase orders for LOW/OUT stock</p>
               </div>
               <input
@@ -221,7 +232,9 @@ export const SettingsView: React.FC = () => {
 
             <div className="flex items-center justify-between">
               <div>
-                <p className="font-medium text-ink dark:text-white">Smart EOQ Calculation</p>
+                <p className="font-medium text-ink dark:text-white flex items-center gap-1.5">
+                  Smart EOQ Calculation <InfoPopover termKey="reorder_quantity" settings={autoSettings} />
+                </p>
                 <p className="text-xs text-muted">Use lead-time variability and safety stock formulas</p>
               </div>
               <input
@@ -237,7 +250,9 @@ export const SettingsView: React.FC = () => {
 
             <div className="flex items-center justify-between">
               <div>
-                <p className="font-medium text-ink dark:text-white">Manager Auto-Approval</p>
+                <p className="font-medium text-ink dark:text-white flex items-center gap-1.5">
+                  Manager Auto-Approval <InfoPopover termKey="auto_approve" settings={autoSettings} />
+                </p>
                 <p className="text-xs text-muted">Approve POs under limit for 4.0+ rated vendors</p>
               </div>
               <input
@@ -267,7 +282,9 @@ export const SettingsView: React.FC = () => {
               <Sliders className="w-5 h-5" />
             </div>
             <div>
-              <h3 className="font-bold text-ink dark:text-white">Target Service Level</h3>
+              <h3 className="font-bold text-ink dark:text-white flex items-center gap-1.5">
+                Target Service Level <InfoPopover termKey="safety_stock" settings={{ ...autoSettings, service_level: serviceLevel?.service_level }} />
+              </h3>
               <p className="text-xs text-muted">Statistical non-stockout probability</p>
             </div>
           </div>
@@ -467,6 +484,123 @@ export const SettingsView: React.FC = () => {
             </p>
           </div>
         </div>
+
+        {/* 5. Operational Thresholds & Governance (Editable & Audited) */}
+        <div className="bg-white dark:bg-[#181B1A] rounded-3xl p-6 border border-black/5 dark:border-white/5 shadow-sm space-y-5 md:col-span-2">
+          <div className="flex items-center justify-between border-b border-black/5 dark:border-white/5 pb-4">
+            <div>
+              <h3 className="font-bold text-ink dark:text-white flex items-center gap-2">
+                Operational Thresholds &amp; Governance
+                <InfoPopover termKey="status_ok_low_critical_out_dead" settings={autoSettings} />
+              </h3>
+              <p className="text-xs text-muted">All threshold updates are recorded in the immutable Audit Trail.</p>
+            </div>
+            {isManagerOrAdmin && (
+              <button
+                type="button"
+                disabled={updateAutoMutation.isPending}
+                onClick={() => {
+                  const payload: Record<string, number> = {};
+                  if (thresholdDraft.critical_ratio_pct !== undefined) payload.critical_ratio_pct = Number(thresholdDraft.critical_ratio_pct);
+                  if (thresholdDraft.dead_stock_days !== undefined) payload.dead_stock_days = Number(thresholdDraft.dead_stock_days);
+                  if (thresholdDraft.auto_approve_limit !== undefined) payload.auto_approve_limit = Number(thresholdDraft.auto_approve_limit);
+                  if (thresholdDraft.auto_approve_min_supplier_rating !== undefined) payload.auto_approve_min_supplier_rating = Number(thresholdDraft.auto_approve_min_supplier_rating);
+                  if (thresholdDraft.stock_out_approval_limit !== undefined) payload.stock_out_approval_limit = Number(thresholdDraft.stock_out_approval_limit);
+                  if (Object.keys(payload).length > 0) {
+                    updateAutoMutation.mutate(payload);
+                  }
+                }}
+                className="px-4 py-2 rounded-full text-xs font-semibold bg-[#5F7F6D] text-white hover:opacity-90"
+              >
+                {updateAutoMutation.isPending ? 'Saving…' : 'Save Thresholds'}
+              </button>
+            )}
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4 text-xs">
+            <div className="p-3.5 rounded-2xl bg-black/5 dark:bg-white/5 space-y-1.5">
+              <label className="font-semibold flex items-center gap-1.5">
+                CRITICAL Ratio (%) <InfoPopover termKey="status_ok_low_critical_out_dead" settings={autoSettings} />
+              </label>
+              <p className="text-[11px] text-muted">SKUs at or below this % of reorder level are marked CRITICAL (default 50%).</p>
+              <input
+                type="number"
+                min={1}
+                max={100}
+                disabled={!isManagerOrAdmin}
+                value={thresholdDraft.critical_ratio_pct ?? String(autoSettings?.critical_ratio_pct ?? 50)}
+                onChange={(e) => setThresholdDraft((d) => ({ ...d, critical_ratio_pct: e.target.value }))}
+                className="w-full px-3 py-1.5 rounded-xl bg-white dark:bg-[#101211] border border-black/10 dark:border-white/10 font-mono"
+              />
+            </div>
+
+            <div className="p-3.5 rounded-2xl bg-black/5 dark:bg-white/5 space-y-1.5">
+              <label className="font-semibold flex items-center gap-1.5">
+                DEAD-Stock Days <InfoPopover termKey="status_ok_low_critical_out_dead" settings={autoSettings} />
+              </label>
+              <p className="text-[11px] text-muted">Days without outward movement before a SKU is flagged DEAD (default 60).</p>
+              <input
+                type="number"
+                min={7}
+                max={365}
+                disabled={!isManagerOrAdmin}
+                value={thresholdDraft.dead_stock_days ?? String(autoSettings?.dead_stock_days ?? 60)}
+                onChange={(e) => setThresholdDraft((d) => ({ ...d, dead_stock_days: e.target.value }))}
+                className="w-full px-3 py-1.5 rounded-xl bg-white dark:bg-[#101211] border border-black/10 dark:border-white/10 font-mono"
+              />
+            </div>
+
+            <div className="p-3.5 rounded-2xl bg-black/5 dark:bg-white/5 space-y-1.5">
+              <label className="font-semibold flex items-center gap-1.5">
+                Large Stock-Out Approval Limit (units) <InfoPopover termKey="approval_status" settings={autoSettings} />
+              </label>
+              <p className="text-[11px] text-muted">Storekeeper Stock Out above this qty requires Manager approval (default 100).</p>
+              <input
+                type="number"
+                min={1}
+                disabled={!isManagerOrAdmin}
+                value={thresholdDraft.stock_out_approval_limit ?? String(autoSettings?.stock_out_approval_limit ?? 100)}
+                onChange={(e) => setThresholdDraft((d) => ({ ...d, stock_out_approval_limit: e.target.value }))}
+                className="w-full px-3 py-1.5 rounded-xl bg-white dark:bg-[#101211] border border-black/10 dark:border-white/10 font-mono"
+              />
+            </div>
+
+            <div className="p-3.5 rounded-2xl bg-black/5 dark:bg-white/5 space-y-1.5">
+              <label className="font-semibold flex items-center gap-1.5">
+                Auto-Approve PO Limit (₹) <InfoPopover termKey="auto_approve" settings={autoSettings} />
+              </label>
+              <p className="text-[11px] text-muted">Maximum PO value eligible for automatic approval (default ₹25,000).</p>
+              <input
+                type="number"
+                min={0}
+                disabled={!isManagerOrAdmin}
+                value={thresholdDraft.auto_approve_limit ?? String(autoSettings?.auto_approve_limit ?? 25000)}
+                onChange={(e) => setThresholdDraft((d) => ({ ...d, auto_approve_limit: e.target.value }))}
+                className="w-full px-3 py-1.5 rounded-xl bg-white dark:bg-[#101211] border border-black/10 dark:border-white/10 font-mono"
+              />
+            </div>
+
+            <div className="p-3.5 rounded-2xl bg-black/5 dark:bg-white/5 space-y-1.5">
+              <label className="font-semibold flex items-center gap-1.5">
+                Auto-Approve Min Supplier Rating <InfoPopover termKey="auto_approve" settings={autoSettings} />
+              </label>
+              <p className="text-[11px] text-muted">Minimum supplier rating (0.0 - 5.0) required for auto-approval (default 4.0).</p>
+              <input
+                type="number"
+                min={0}
+                max={5}
+                step={0.1}
+                disabled={!isManagerOrAdmin}
+                value={thresholdDraft.auto_approve_min_supplier_rating ?? String(autoSettings?.auto_approve_min_supplier_rating ?? 4.0)}
+                onChange={(e) => setThresholdDraft((d) => ({ ...d, auto_approve_min_supplier_rating: e.target.value }))}
+                className="w-full px-3 py-1.5 rounded-xl bg-white dark:bg-[#101211] border border-black/10 dark:border-white/10 font-mono"
+              />
+            </div>
+          </div>
+        </div>
+
+        {/* 6. Dataset Upload Wizard & Registry (Admin Only) */}
+        {isAdmin && <DatasetUploadWizard />}
       </div>
     </div>
   );

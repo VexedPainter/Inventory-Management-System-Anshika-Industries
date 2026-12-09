@@ -298,6 +298,26 @@ TOOLS_SCHEMA = [
                 "required": ["sku", "new_level"]
             }
         }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "create_customer",
+            "description": "Create or link a B2B customer account from name, GSTIN, city, contact person, and phone. Executes automatically only when confidence >= 0.85 and GSTIN is valid; otherwise returns a proposal card.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "description": "Customer / company name."},
+                    "gstin": {"type": "string", "description": "15-character Indian GSTIN."},
+                    "city": {"type": "string", "description": "City name."},
+                    "state": {"type": "string", "description": "State name (derived from GSTIN if valid)."},
+                    "contact_person": {"type": "string", "description": "Contact person name."},
+                    "phone": {"type": "string", "description": "Contact phone number."},
+                    "email": {"type": "string", "description": "Contact email address."}
+                },
+                "required": ["name"]
+            }
+        }
     }
 ]
 
@@ -810,9 +830,107 @@ def execute_apply_reorder_level(db: Session, sku: str, new_level: int) -> dict:
     }
 
 
+def execute_create_customer(
+    db: Session,
+    *,
+    name: str = "",
+    gstin: Optional[str] = None,
+    city: Optional[str] = None,
+    state: Optional[str] = None,
+    contact_person: Optional[str] = None,
+    phone: Optional[str] = None,
+    email: Optional[str] = None,
+    actor_username: str = "manager",
+    actor_role: str = "manager",
+) -> dict:
+    from customer_capture import validate_and_dedupe_customer, auto_capture_customer
+
+    if actor_role == "storekeeper":
+        return {"status": "forbidden", "error": "Storekeeper cannot create customer accounts."}
+
+    check = validate_and_dedupe_customer(
+        db,
+        name=name,
+        gstin=gstin,
+        phone=phone,
+        city=city,
+        state=state,
+        contact_person=contact_person,
+        email=email,
+    )
+    if check["matched_customer"] is not None:
+        mc = check["matched_customer"]
+        return {
+            "status": "linked",
+            "customer_id": mc.id,
+            "customer_name": mc.name,
+            "gstin": mc.gstin or "",
+            "state": mc.state,
+            "city": mc.city,
+            "match_reason": check["match_reason"],
+            "confidence": check["confidence"],
+        }
+
+    if check["confidence"] >= 0.85 and check["gstin_valid"]:
+        cap = auto_capture_customer(
+            db,
+            name=name,
+            gstin=gstin,
+            phone=phone,
+            city=city,
+            state=state,
+            contact_person=contact_person,
+            email=email,
+            source="ai_chat",
+            actor_username=actor_username,
+            actor_role=actor_role,
+            commit=True,
+        )
+        c = cap["customer"]
+        return {
+            "status": "auto_created",
+            "customer_id": c.id,
+            "customer_name": c.name,
+            "gstin": c.gstin or "",
+            "state": c.state,
+            "city": c.city,
+            "ticket_no": cap["ticket"].ticket_no if cap.get("ticket") else None,
+            "toast": cap.get("toast"),
+            "confidence": cap["confidence"],
+        }
+
+    norm = check["normalized"]
+    return {
+        "status": "action_required",
+        "confidence": check["confidence"],
+        "gstin_valid": check["gstin_valid"],
+        "gstin_reason": check["gstin_reason"],
+        "proposed_action": {
+            "action": "create_customer",
+            "action_type": "create_customer",
+            "summary": f"Create Customer: {norm['name']} ({norm['city']}, {norm['state']})" + (f" · GSTIN {norm['gstin']}" if norm['gstin'] else " · Missing/Invalid GSTIN"),
+            "endpoint": "/api/customers",
+            "method": "POST",
+            "requires_role": ["admin", "manager"],
+            "payload": {
+                "name": norm["name"],
+                "gstin": norm["gstin"] or "",
+                "state": norm["state"],
+                "city": norm["city"],
+                "contact_person": norm["contact_person"] or "",
+                "phone": norm["phone"] or "",
+                "email": norm["email"] or "",
+                "price_tier": "Standard",
+                "credit_limit": 0.0,
+                "credit_days": 0,
+            },
+        },
+    }
+
+
 # ─── Master Tool Dispatcher ─────────────────────────────────────────
 
-def execute_tool(tool_name: str, args: dict, db: Session) -> dict:
+def execute_tool(tool_name: str, args: dict, db: Session, user: str = "manager", role: str = "manager") -> dict:
     """Safely execute tool by name with provided arguments."""
     try:
         if tool_name == "search_items":
@@ -847,6 +965,19 @@ def execute_tool(tool_name: str, args: dict, db: Session) -> dict:
             return execute_create_quote_draft(db, args.get("customer", ""), args.get("lines", []))
         elif tool_name == "apply_reorder_level":
             return execute_apply_reorder_level(db, args.get("sku", ""), args.get("new_level", 10))
+        elif tool_name == "create_customer":
+            return execute_create_customer(
+                db,
+                name=args.get("name", ""),
+                gstin=args.get("gstin"),
+                city=args.get("city"),
+                state=args.get("state"),
+                contact_person=args.get("contact_person"),
+                phone=args.get("phone"),
+                email=args.get("email"),
+                actor_username=user,
+                actor_role=role,
+            )
         else:
             return {"error": f"Unknown tool '{tool_name}'"}
     except Exception as e:
@@ -931,7 +1062,7 @@ def check_ai_health() -> dict:
 
 # ─── Intelligent Grounded Fallback Agent ────────────────────────────
 
-def _run_fallback_agent_impl(user_message: str, db: Session, user: str = "storekeeper") -> dict:
+def _run_fallback_agent_impl(user_message: str, db: Session, user: str = "storekeeper", role: str = "storekeeper") -> dict:
     """
     Intelligent tool-backed rule engine executed when GROQ_API_KEY is not configured.
     Interprets user intent, executes actual tools against the database, grounds claims
@@ -951,6 +1082,126 @@ def _run_fallback_agent_impl(user_message: str, db: Session, user: str = "storek
         "order", "stock", "nahi", "zyada", "kab", "kya", "kyun",
         "mangao", "udhaar", "khapat", "kitne"
     ])
+
+    # 0-D. Active Dataset identity query
+    if any(k in q for k in ["which dataset", "what dataset", "active dataset", "kaunsa dataset", "dataset are you using", "current dataset"]):
+        from dataset_manager import get_dataset_overview
+        ov = get_dataset_overview(db)
+        ds = ov["active_dataset"]
+        cnt = ov["counts"]
+        tool_calls.append({"tool": "get_dataset_overview", "args": {}})
+        syn_tag = " (Synthetic Demo Data)" if ds.get("is_synthetic") else " (Uploaded Production/Custom Dataset)"
+        narrative = (
+            f"📊 **Active Dataset:** `{ds['name']}`{syn_tag}\n"
+            f"- **Items (SKUs):** {cnt['items']}\n"
+            f"- **Suppliers:** {cnt['suppliers']} | **Customers:** {cnt['customers']}\n"
+            f"- **Stock Movements:** {cnt['movements']} | **Purchase Orders:** {cnt['purchase_orders']}\n"
+            f"- **Quality Score:** {ds.get('quality_score', 100)}%"
+        )
+        return {"response": narrative, "model": "grounded-fallback-agent", "tokens_used": 65, "tool_calls": tool_calls, "proposed_action": None, "status": "success", "mode": "offline"}
+
+    # 0-H. HINGLISH / HINDI / ENGLISH: create_customer intent
+    is_create_customer = bool(
+        re.search(
+            r"\b(add|create|onboard|register|new)\s+(a\s+)?(customer|client|party)\b"
+            r"|customer\s+(add|create|jodo|jod|banao)\b"
+            r"|ग्राहक\s*(जोड़ें|जोड़ो|बनाएं|बनाओ|ऐड)"
+            r"|नया\s*ग्राहक",
+            user_message,
+            flags=re.I,
+        )
+    )
+    if is_create_customer:
+        gstin_m = re.search(r"\b([0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z])\b", user_message.upper())
+        phone_m = re.search(r"(?:\+91[\s-]?)?([6-9]\d{9})\b", re.sub(r"[\s-]", "", user_message))
+        email_m = re.search(r"[\w.+-]+@[\w-]+\.[\w.-]+", user_message)
+        contact_m = re.search(r"(?:contact|attn|संपर्क)\s*[:\-]?\s*([A-Za-z][A-Za-z\s]{1,40}?)(?=\s+\d{6,}|,|$)", user_message, flags=re.I)
+
+        # Strip command prefix to isolate comma-separated fields
+        body = re.sub(
+            r"^.*?(?:add\s+(?:a\s+)?customer|create\s+(?:a\s+)?customer|onboard\s+customer|customer\s+(?:add|create)\s*karo|नया\s*ग्राहक\s*(?:जोड़ें|जोड़ो)?|ग्राहक\s*(?:जोड़ें|जोड़ो|बनाएं|बनाओ))\s*[:\-]?\s*",
+            "",
+            user_message.strip(),
+            flags=re.I,
+        )
+        parts = [p.strip() for p in body.split(",") if p.strip()]
+        name_val = ""
+        city_val = None
+        for p in parts:
+            pl = p.lower()
+            if gstin_m and gstin_m.group(1).lower() in pl:
+                continue
+            if "gstin" in pl or "gst" in pl:
+                continue
+            if pl.startswith(("contact", "attn", "संपर्क", "phone", "mob")):
+                continue
+            if phone_m and phone_m.group(1) in re.sub(r"\D", "", p) and len(re.sub(r"[^a-zA-Z]", "", p)) < 3:
+                continue
+            if not name_val:
+                name_val = p
+            elif not city_val:
+                city_val = p
+
+        args = {
+            "name": name_val or "New Customer",
+            "gstin": gstin_m.group(1) if gstin_m else None,
+            "city": city_val,
+            "contact_person": contact_m.group(1).strip() if contact_m else None,
+            "phone": phone_m.group(1) if phone_m else None,
+            "email": email_m.group(0) if email_m else None,
+        }
+        tool_calls.append({"tool": "create_customer", "args": args})
+        res_c = execute_create_customer(db, **args, actor_username=user, actor_role=role)
+
+        if res_c.get("status") == "forbidden":
+            msg = (
+                "❌ **अनुमति अस्वीकृत:** स्टोरकीपर ग्राहक खाता नहीं बना सकता।"
+                if is_hindi_script else
+                "❌ **Permission denied:** Storekeeper customer account create nahi kar sakta."
+                if is_hinglish else
+                "❌ **Permission denied:** Storekeeper cannot create customer accounts. Only Manager or Admin can."
+            )
+            return {"response": msg, "model": "grounded-fallback-agent", "tokens_used": 45, "tool_calls": tool_calls, "proposed_action": None, "status": "success", "mode": "offline"}
+
+        if res_c.get("status") == "linked":
+            msg = (
+                f"🔗 ग्राहक पहले से मौजूद है: **{res_c['customer_name']}** (`{res_c['gstin'] or 'No GSTIN'}`, {res_c['city']}, {res_c['state']})। नया डुप्लिकेट नहीं बनाया गया।"
+                if is_hindi_script else
+                f"🔗 Existing customer mil gaya: **{res_c['customer_name']}** ({res_c['city']}, {res_c['state']}). Duplicate create nahi kiya."
+                if is_hinglish else
+                f"🔗 Linked to existing customer **{res_c['customer_name']}** ({res_c['city']}, {res_c['state']}; match: `{res_c['match_reason']}`). No duplicate created."
+            )
+            return {"response": msg, "model": "grounded-fallback-agent", "tokens_used": 60, "tool_calls": tool_calls, "proposed_action": None, "status": "success", "mode": "offline"}
+
+        if res_c.get("status") == "auto_created":
+            msg = (
+                f"✅ ग्राहक स्वतः बन गया: **{res_c['customer_name']}** (`{res_c['gstin']}`, राज्य: {res_c['state']}). टिकट: `{res_c['ticket_no']}`।"
+                if is_hindi_script else
+                f"✅ Customer auto-create ho gaya: **{res_c['customer_name']}** (`{res_c['gstin']}`, State: {res_c['state']}). Ticket: `{res_c['ticket_no']}`."
+                if is_hinglish else
+                f"✅ **Customer auto-created:** {res_c['customer_name']} (`{res_c['gstin']}`, State: {res_c['state']}). Ticket: `{res_c['ticket_no']}` (Credit Limit: ₹0, Terms: Advance — queued for manager review)."
+            )
+            return {
+                "response": msg,
+                "model": "grounded-fallback-agent",
+                "tokens_used": 80,
+                "tool_calls": tool_calls,
+                "proposed_action": None,
+                "auto_created_customer": res_c,
+                "toast": res_c.get("toast"),
+                "status": "success",
+                "mode": "offline",
+            }
+
+        prop = res_c.get("proposed_action")
+        msg = (
+            f"📝 **ग्राहक प्रस्ताव (समीक्षा आवश्यक):** `{prop['payload']['name']}` के लिए मान्य GSTIN नहीं मिला। पुष्टि करने के लिए नीचे कार्ड का उपयोग करें।"
+            if is_hindi_script else
+            f"📝 **Customer Proposal:** `{prop['payload']['name']}` ke liye valid GSTIN missing hai. Confirm karne ke liye niche card check karein."
+            if is_hinglish else
+            f"📝 **Customer Proposal (Needs Review):** Missing or invalid GSTIN for **{prop['payload']['name']}** (confidence: {res_c.get('confidence', 0):.2f}). Review & confirm the pre-filled card below."
+        )
+        return {"response": msg, "model": "grounded-fallback-agent", "tokens_used": 75, "tool_calls": tool_calls, "proposed_action": prop, "status": "success", "mode": "offline"}
 
     # 0-H. HINGLISH / HINDI intent shortcuts (checked before English handlers)
 
@@ -1527,9 +1778,9 @@ def _run_fallback_agent_impl(user_message: str, db: Session, user: str = "storek
     }
 
 
-def run_fallback_agent(user_message: str, db: Session, user: str = "storekeeper") -> dict:
+def run_fallback_agent(user_message: str, db: Session, user: str = "storekeeper", role: str = "storekeeper") -> dict:
     """Intelligent tool-backed rule engine executed when GROQ_API_KEY is not configured or offline."""
-    res = _run_fallback_agent_impl(user_message, db, user=user)
+    res = _run_fallback_agent_impl(user_message, db, user=user, role=role)
     if isinstance(res, dict):
         res.setdefault("mode", "offline")
         res.setdefault("reason", "rule-based fallback")
@@ -1558,7 +1809,7 @@ def run_chat_agent(
     api_key = os.environ.get("GROQ_API_KEY")
 
     if not api_key:
-        result = run_fallback_agent(user_message, db, user=user)
+        result = run_fallback_agent(user_message, db, user=user, role=role)
         result["mode"] = "offline"
         result["reason"] = "GROQ_API_KEY is not configured in .env"
         latency = int((time.time() - start_time) * 1000)
@@ -1614,7 +1865,7 @@ def run_chat_agent(
                 tool_calls_executed.append({"tool": func_name, "args": func_args})
 
                 # Execute tool
-                tool_output = execute_tool(func_name, func_args, db)
+                tool_output = execute_tool(func_name, func_args, db, user=user, role=role)
 
                 # Capture proposed action for write operations
                 if "proposed_action" in tool_output:
@@ -1667,7 +1918,7 @@ def run_chat_agent(
     except Exception as e:
         reason = classify_groq_error(e)
         logger.warning(f"[Groq Agent] Falling back due to exception ({reason}): {e}")
-        result = run_fallback_agent(user_message, db, user=user)
+        result = run_fallback_agent(user_message, db, user=user, role=role)
         result["mode"] = "offline"
         result["reason"] = reason
         latency = int((time.time() - start_time) * 1000)
@@ -1702,7 +1953,7 @@ async def stream_chat_agent(
     # If no Groq key, stream using fallback
     if not api_key:
         yield f"data: {json.dumps({'type': 'status', 'content': 'Querying live database tools...'})}\n\n"
-        res = run_fallback_agent(user_message, db, user=user)
+        res = run_fallback_agent(user_message, db, user=user, role=role)
 
         for tc in res.get("tool_calls", []):
             yield f"data: {json.dumps({'type': 'tool_call', 'name': tc['tool'], 'args': tc['args']})}\n\n"
@@ -1760,7 +2011,7 @@ async def stream_chat_agent(
                 tool_calls_executed.append({"tool": func_name, "args": func_args})
                 yield f"data: {json.dumps({'type': 'tool_call', 'name': func_name, 'args': func_args})}\n\n"
 
-                tool_output = execute_tool(func_name, func_args, db)
+                tool_output = execute_tool(func_name, func_args, db, user=user, role=role)
                 if "proposed_action" in tool_output:
                     proposed_action = tool_output["proposed_action"]
                     yield f"data: {json.dumps({'type': 'proposed_action', 'action': proposed_action})}\n\n"
@@ -1805,7 +2056,7 @@ async def stream_chat_agent(
     except Exception as e:
         reason = classify_groq_error(e)
         logger.warning(f"[Groq Stream] Error streaming ({reason}), using fallback: {e}")
-        res = run_fallback_agent(user_message, db, user=user)
+        res = run_fallback_agent(user_message, db, user=user, role=role)
         for tc in res.get("tool_calls", []):
             yield f"data: {json.dumps({'type': 'tool_call', 'name': tc['tool'], 'args': tc['args']})}\n\n"
         if res.get("proposed_action"):

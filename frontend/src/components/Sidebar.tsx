@@ -20,6 +20,8 @@ import {
   Activity,
   MoreHorizontal,
   X,
+  BookOpen,
+  Database,
   type LucideIcon,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
@@ -39,6 +41,8 @@ export type TabKey =
   | 'users'
   | 'business-impact'
   | 'settings'
+  | 'datasets'
+  | 'help-glossary'
   | 'dev-motion';
 
 interface NavItem {
@@ -55,16 +59,18 @@ const NAV_ITEMS: NavItem[] = [
   { key: 'movements', label: 'Movements', icon: ArrowLeftRight, roles: ['admin', 'manager', 'storekeeper'] },
   { key: 'procurement', label: 'Purchase Orders', icon: ShoppingCart, roles: ['admin', 'manager', 'storekeeper'] },
   { key: 'sales', label: 'Sales & Invoices', icon: Receipt, roles: ['admin', 'manager', 'storekeeper'] },
-  { key: 'customers', label: 'Customers', icon: Users, roles: ['admin', 'manager', 'storekeeper'] },
-  { key: 'suppliers', label: 'Suppliers', icon: Truck, roles: ['admin', 'manager', 'storekeeper'] },
-  { key: 'reports', label: 'Reports', icon: FileText, roles: ['admin', 'manager', 'storekeeper'] },
-  { key: 'analytics', label: 'Analytics', icon: BarChart3, roles: ['admin', 'manager', 'storekeeper'] },
-  { key: 'ai-copilot', label: 'AI Copilot', icon: Sparkles, roles: ['admin', 'manager', 'storekeeper'] },
+  { key: 'customers', label: 'Customers', icon: Users, roles: ['admin', 'manager'] },
+  { key: 'suppliers', label: 'Suppliers', icon: Truck, roles: ['admin', 'manager'] },
+  { key: 'reports', label: 'Reports', icon: FileText, roles: ['admin', 'manager'] },
+  { key: 'analytics', label: 'Analytics', icon: BarChart3, roles: ['admin', 'manager'] },
+  { key: 'ai-copilot', label: 'AI Copilot', icon: Sparkles, roles: ['admin', 'manager'] },
   { key: 'audit', label: 'Audit Trail', icon: ShieldAlert, roles: ['admin', 'manager'] },
   { key: 'users', label: 'User Accounts', icon: UserCog, roles: ['admin'] },
   { key: 'business-impact', label: 'Business Impact', icon: Calculator, roles: ['admin', 'manager'] },
-  { key: 'settings', label: 'Settings', icon: Settings, roles: ['admin', 'manager', 'storekeeper'] },
-  { key: 'dev-motion', label: 'Motion System (/dev/motion)', icon: Activity, roles: ['admin', 'manager', 'storekeeper'], devOnly: true },
+  { key: 'settings', label: 'Settings', icon: Settings, roles: ['admin'] },
+  { key: 'datasets', label: 'Dataset Overview', icon: Database, roles: ['admin', 'manager', 'storekeeper'] },
+  { key: 'help-glossary', label: 'Help & Glossary', icon: BookOpen, roles: ['admin', 'manager', 'storekeeper'] },
+  { key: 'dev-motion', label: 'Motion System (/dev/motion)', icon: Activity, roles: ['admin'], devOnly: true },
 ];
 
 interface SidebarProps {
@@ -83,9 +89,14 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const [isMoreOpen, setIsMoreOpen] = useState(false);
 
   const role = user?.role || 'storekeeper';
+  const deskLabel = role === 'admin' ? 'Control Room' : role === 'manager' ? 'Operations Desk' : 'Warehouse Desk';
   const visibleItems = NAV_ITEMS.filter(item => {
     if (item.devOnly && !import.meta.env.DEV) return false;
     return item.roles.includes(role);
+  }).map(item => {
+    if (item.key === 'dashboard') return { ...item, label: deskLabel };
+    if (item.key === 'sales' && role === 'storekeeper') return { ...item, label: 'Dispatches' };
+    return item;
   });
 
   // 4 Primary Mobile tabs
@@ -170,7 +181,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
         {/* Bottom utility icons */}
         <div className="w-full flex flex-col items-center gap-2 pt-3 border-t border-hairline-light dark:border-hairline-dark">
-          {onOpenSettings && (
+          {role === 'admin' && onOpenSettings && (
             <button
               onClick={onOpenSettings}
               className="w-10 h-10 rounded-full flex items-center justify-center text-muted hover:text-ink-light dark:hover:text-ink-dark hover:bg-black/5 dark:hover:bg-white/5 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sage"

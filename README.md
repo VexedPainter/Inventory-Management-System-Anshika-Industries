@@ -9,7 +9,29 @@
 [![Python](https://img.shields.io/badge/Python-3.11_--_3.14-3776AB?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org/)
 [![SQLite](https://img.shields.io/badge/SQLite-Database-003B57?style=for-the-badge&logo=sqlite&logoColor=white)](https://sqlite.org/)
 
-📖 **[5-Minute Demo Guide →](DEMO.md)**
+📖 **[5-Minute Demo Guide →](DEMO.md)** · 📋 **[Full Documentation Report →](docs/DOCUMENTATION_REPORT.md)** · 🎓 **[Viva Cheatsheet →](docs/VIVA_CHEATSHEET.md)**
+
+---
+
+## ✨ What's New (Role Desks, Linked Tickets, Auto-Capture, Honest Forecasting & Dataset Engine)
+
+- **Role-Specific Home Desks & Strict Server RBAC**:
+  - **Storekeeper (`Warehouse Desk`)**: Today's tasks (POs to receive, pending dispatches, assigned cycle counts), quick Stock In/Out/QR/Challan actions, and own activity tickets. Prices, margins, revenue, receivables, supplier ratings, analytics, reports, users, settings, and audit are hidden in UI and stripped/403-blocked on the server.
+  - **Manager (`Operations Desk`)**: Approvals queue (POs, cycle counts, held stock adjustments/large stock-outs, auto-created customers), live Storekeeper Activity feed, low-stock reorders, receivables, and supplier performance.
+  - **Admin (`Control Room`)**: Full system access plus company-wide Activity Timeline, security events/lockouts, user accounts, database backups, AI usage, system health, and Dataset management.
+- **Linked Activity Tickets (`SK` / `MG` / `AD`) & Approval Workflow**:
+  - Every operation generates a monotonic, never-reused `<ROLE>-<YYMMDD>-<4-digit>` ticket (`activity_tickets`) linked via `parent_ticket_no`, with real-time WebSocket toasts, `ActivityFeed`, `Paste ticket ID` top-bar lookup, and `TicketTimelineDrawer`.
+  - Storekeeper `ADJUST` and `STOCK_OUT` above `stock_out_approval_limit` (default `100` units) are held as `PENDING_APPROVAL` without mutating stock until Manager/Admin approves.
+- **Autonomous Customer Auto-Capture**:
+  - Single validation + Mod-36 GSTIN checksum + 2-digit state derivation + fuzzy deduplication function (`customer_capture.py`).
+  - Auto-captures customers from quotes, sales orders, WhatsApp opt-ins, document scans, and Ani AI chat (`create_customer` tool in English, Hindi, and Hinglish). High-confidence valid-GSTIN customers auto-create as `ACTIVE` (`credit_limit=0`, `payment_terms="Advance"`, `needs_review=True`); lower-confidence/missing-GSTIN records create `PENDING_REVIEW` drafts.
+- **Truthful Multi-Model Forecasting & Honest Reporting**:
+  - Per-SKU validation selection across `Naive`, `Moving Average (8w)`, `Simple Exponential Smoothing`, `Holt's Linear Trend`, and `Croston-SBA` evaluated on a held-out 8-week test window with `WAPE`, `Bias`, `MASE`, portfolio volume-weighted accuracy, `"Not enough history"` guards, and explicit `"synthetic demo data"` markers.
+- **In-App Help, Glossary & Governance Settings**:
+  - Reusable `(i)` `InfoPopover` across KPIs, status chips, charts, and headers; searchable `Help & Glossary` page with interactive workflow diagram; editable & audited thresholds (`critical_ratio_pct`, `dead_stock_days`, `auto_approve_limit`, `auto_approve_min_supplier_rating`, `stock_out_approval_limit`).
+- **Admin Dataset Upload Wizard & Overview**:
+  - Multi-sheet XLSX/XLS/CSV upload (content-type checked, macro-rejected, max 20 MB), fuzzy column mapping, dry-run QA report with downloadable skipped-rows CSV, `REPLACE`/`MERGE` with pre-import backup, one-click `Undo / Restore`, `Reset to Demo Data`, background recomputation, and `Dataset Overview` page for all roles.
+- **Automated Test Suite**: **333 pytest tests passing** (`test_rbac_tickets.py`, `test_customer_auto_capture.py`, `test_datasets.py`, `test_analytics_features.py`, etc.) and `npm run build` passing with 0 TypeScript errors.
 
 ---
 

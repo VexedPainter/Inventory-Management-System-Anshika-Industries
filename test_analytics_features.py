@@ -298,3 +298,48 @@ def test_analytics_api_endpoints(client):
     assert "inventory_turnover" in stats
     assert "days_of_inventory" in stats
     assert "working_capital_tied_up" in stats
+
+
+def test_forecast_method_selection_bias_mase_and_portfolio(client):
+    """Verify truthful method names, validation->test split, bias, MASE, Croston-SBA, and portfolio accuracy."""
+    from preventive_intelligence import _forecast_croston_sba
+
+    # 1. Croston-SBA on intermittent demand
+    intermittent = [0, 0, 5, 0, 0, 0, 4, 0, 0, 6, 0, 0]
+    preds, _ = _forecast_croston_sba(intermittent, 4)
+    assert len(preds) == 4
+    assert all(p > 0 for p in preds)
+
+    # 2. Seed synthetic demo history -> marks as synthetic demo data
+    headers = {"X-User-Role": "admin"}
+    seed_res = client.post("/api/analytics/seed-demo-history", headers=headers)
+    assert seed_res.status_code == 200
+    assert seed_res.json().get("data_source") == "synthetic demo data"
+
+    # 3. Single SKU forecast has truthful method, bias, MASE, and synthetic marker
+    fc_res = client.get("/api/analytics/forecast/1", headers=headers)
+    assert fc_res.status_code == 200
+    fc = fc_res.json()
+    allowed_methods = {"Naive", "Moving Average (8w)", "Simple Exponential Smoothing", "Holt's Linear Trend", "Croston-SBA"}
+    assert fc["chosen_method"] in allowed_methods
+    assert fc["model"] == fc["chosen_method"]
+    assert "Holt-Winters" not in fc["model"]
+    bm = fc["backtest_metrics"]
+    assert "wape" in bm and "bias" in bm and "mase" in bm
+    assert bm["evaluation_weeks"] == 8
+    assert bm["validation_weeks"] == 8
+
+    # 4. Portfolio accuracy endpoint
+    port_res = client.get("/api/analytics/portfolio-accuracy", headers=headers)
+    assert port_res.status_code == 200
+    port = port_res.json()
+    assert port["total_skus"] >= 1
+    assert "portfolio_wape" in port
+    assert "reliable_skus" in port
+    assert "mean_wape" in port
+    assert "median_wape" in port
+    assert port["has_synthetic_data"] is True
+    assert len(port["skus"]) == port["total_skus"]
+    first_sku = port["skus"][0]
+    assert first_sku["chosen_method"] in allowed_methods
+    assert "bias" in first_sku and "mase" in first_sku

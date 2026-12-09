@@ -20,6 +20,7 @@ import { apiFetch, downloadFile } from '../api/client';
 import { useAuth } from '../context/AuthContext';
 import { useOrb } from '../context/OrbContext';
 import { Skeleton } from '../components/Skeleton';
+import { InfoPopover } from '../components/InfoPopover';
 
 interface PurchaseOrder {
   id: number;
@@ -237,9 +238,9 @@ export const ProcurementView: React.FC = () => {
                 <th className="py-3.5 px-4">PO Number</th>
                 <th className="py-3.5 px-4">Supplier</th>
                 <th className="py-3.5 px-4">Created Date</th>
-                <th className="py-3.5 px-4">Expected Date</th>
-                <th className="py-3.5 px-4 text-right">PO Total</th>
-                <th className="py-3.5 px-4 text-center">Status</th>
+                <th className="py-3.5 px-4">Expected Date <InfoPopover termKey="overdue" /></th>
+                {user?.role !== 'storekeeper' && <th className="py-3.5 px-4 text-right">PO Total</th>}
+                <th className="py-3.5 px-4 text-center">Status <InfoPopover termKey="auto_approve" /></th>
                 <th className="py-3.5 px-4 text-center">Actions</th>
               </tr>
             </thead>
@@ -288,9 +289,11 @@ export const ProcurementView: React.FC = () => {
                         </span>
                       </td>
 
-                      <td className="py-2 px-4 text-right font-mono font-bold text-ink-light dark:text-ink-dark">
-                        ₹{(po.total_cost || po.total_amount || 0).toLocaleString('en-IN')}
-                      </td>
+                      {user?.role !== 'storekeeper' && (
+                        <td className="py-2 px-4 text-right font-mono font-bold text-ink-light dark:text-ink-dark">
+                          ₹{(po.total_cost || po.total_amount || 0).toLocaleString('en-IN')}
+                        </td>
+                      )}
 
                       <td className="py-2 px-4 text-center">
                         {st === 'PENDING' && (

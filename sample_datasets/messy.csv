@@ -1,0 +1,6 @@
+Part No,Part Description,Type,On Hand,Min Level,Cost Price,Bin
+MSY-001,MIG Diffuser Heavy,MIG Welding,45,15,85.0,R4-B1
+MSY-002,TIG Ceramic Cup #7,TIG Welding,60,20,35.0,R4-B2
+,Missing SKU Row,MIG Welding,10,5,10.0,R4-B3
+MSY-003,Negative Qty Row,MIG Welding,-12,5,20.0,R4-B4
+MSY-004,Gas Hose 5m,Safety & Accessories,25,10,420.0,R4-B5

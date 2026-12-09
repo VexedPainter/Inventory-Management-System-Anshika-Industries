@@ -232,7 +232,7 @@ def test_04_stock_in_out_and_negative_rejection():
     )
     assert res_no_reason.status_code == 400
 
-    # 5. Stock Adjust: valid adjustment
+    # 5. Stock Adjust: storekeeper submission creates PENDING_APPROVAL ticket (stock unchanged until manager approves)
     res_adj = client.post(
         "/api/stock/adjust",
         headers={"X-User-Role": "storekeeper"},
@@ -243,7 +243,20 @@ def test_04_stock_in_out_and_negative_rejection():
         }
     )
     assert res_adj.status_code == 200
-    assert res_adj.json()["current_quantity"] == 17
+    assert res_adj.json()["status"] == "pending_approval"
+    assert res_adj.json()["current_quantity"] == 20
+    ticket_no = res_adj.json()["ticket_no"]
+
+    res_app = client.post(
+        f"/api/activity/{ticket_no}/approve",
+        headers={"X-User-Role": "manager"},
+    )
+    assert res_app.status_code == 200
+    assert res_app.json()["status"] == "APPROVED"
+
+    inv_after = client.get("/api/inventory?search=ANI-MOV-TEST-01", headers={"X-User-Role": "manager"}).json()
+    matched = [i for i in inv_after if i["sku"] == "ANI-MOV-TEST-01"][0]
+    assert matched["quantity"] == 17
 
 
 def test_05_auto_reorder_and_open_po_suppression():
