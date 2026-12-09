@@ -3579,6 +3579,11 @@ async def import_csv_catalog(
 
 # ─── Standard CSV Export Engine ───────────────────────────────────────
 
+@app.get("/api/export/comprehensive", dependencies=[Depends(require_roles(["admin", "manager"]))])
+async def export_comprehensive(db: Session = Depends(get_db)):
+    """Generate a multi-tab comprehensive Excel audit workbook."""
+    return await export_excel("comprehensive", db)
+
 @app.get("/api/export/csv/{export_type}", dependencies=[Depends(require_roles(["admin", "manager"]))])
 @app.get("/api/export/{export_type}", dependencies=[Depends(require_roles(["admin", "manager"]))])
 async def export_csv(export_type: str, db: Session = Depends(get_db)):
@@ -3632,7 +3637,6 @@ async def export_csv(export_type: str, db: Session = Depends(get_db)):
     )
 
 @app.get("/api/export/excel/{export_type}", dependencies=[Depends(require_roles(["admin", "manager"]))])
-@app.get("/api/export/comprehensive", dependencies=[Depends(require_roles(["admin", "manager"]))])
 async def export_excel(export_type: str = "comprehensive", db: Session = Depends(get_db)):
     """Generate a multi-tab professional Excel audit workbook."""
     wb = openpyxl.Workbook()

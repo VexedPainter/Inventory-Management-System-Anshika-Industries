@@ -339,7 +339,8 @@ export const InventoryCatalogView: React.FC = () => {
             </motion.button>
           )}
 
-          {/* Low-stock Exports */}
+          {/* Low-stock Exports (Admin / Manager only) */}
+          {user?.role !== 'storekeeper' && (
           <div className="flex items-center gap-1 bg-card-light dark:bg-card-dark border border-hairline-light dark:border-hairline-dark rounded-pill px-2.5 py-1 text-xs">
             <span className="text-muted font-medium pr-1">Low-stock:</span>
             <button
@@ -363,6 +364,7 @@ export const InventoryCatalogView: React.FC = () => {
               CSV
             </button>
           </div>
+          )}
 
           {/* QR Labels Dropdown Menu */}
           <div className="relative">

@@ -167,6 +167,7 @@ export const ProcurementView: React.FC = () => {
 
         <div className="flex items-center gap-2 flex-wrap">
           {/* All POs (PDF) */}
+          {user?.role !== 'storekeeper' && (
           <motion.button
             whileTap={{ scale: 0.98 }}
             onClick={() => downloadFile('/api/pdf/bulk-procurement', 'All_Purchase_Orders.pdf')}
@@ -175,6 +176,7 @@ export const ProcurementView: React.FC = () => {
             <Download size={13} />
             <span>All POs (PDF)</span>
           </motion.button>
+          )}
 
           <motion.button
             whileTap={{ scale: 0.98 }}

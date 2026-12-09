@@ -1,6 +1,7 @@
 import React, { useState, useMemo } from 'react';
 import { BookOpen, Search, ArrowRight, Workflow } from 'lucide-react';
 import { GLOSSARY_ENTRIES } from '../data/glossary';
+import { useAuth } from '../context/AuthContext';
 
 const FLOW_STEPS = [
   { step: '1. Stock', desc: 'Items & bins', filter: 'Status' },
@@ -15,14 +16,34 @@ const FLOW_STEPS = [
 ];
 
 export const HelpGlossaryView: React.FC = () => {
+  const { user } = useAuth();
+  const isStorekeeper = user?.role === 'storekeeper';
   const [query, setQuery] = useState('');
   const [category, setCategory] = useState<string>('All');
 
-  const categories = ['All', 'Status & Stock', 'Forecasting & Analytics', 'Finance & GST', 'Automation & Tickets', 'AI Copilot'];
+  const categories = isStorekeeper
+    ? ['All', 'Status & Stock', 'Automation & Tickets']
+    : ['All', 'Status & Stock', 'Forecasting & Analytics', 'Finance & GST', 'Automation & Tickets', 'AI Copilot'];
+
+  const visibleEntries = useMemo(() => {
+    if (!isStorekeeper) return GLOSSARY_ENTRIES;
+    return GLOSSARY_ENTRIES.filter((entry) => {
+      if (entry.category === 'Finance & GST' || entry.category === 'Forecasting & Analytics' || entry.category === 'AI Copilot') {
+        return false;
+      }
+      const text = `${entry.term} ${entry.definition} ${entry.formula()} ${entry.example}`;
+      return !text.includes('₹');
+    });
+  }, [isStorekeeper]);
+
+  const visibleSteps = useMemo(() => {
+    if (!isStorekeeper) return FLOW_STEPS;
+    return FLOW_STEPS.filter((s) => !['7. Invoice', '8. Payment', '9. Report'].includes(s.step));
+  }, [isStorekeeper]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
-    return GLOSSARY_ENTRIES.filter((entry) => {
+    return visibleEntries.filter((entry) => {
       if (category !== 'All' && entry.category !== category) return false;
       if (!q) return true;
       return (
@@ -33,7 +54,7 @@ export const HelpGlossaryView: React.FC = () => {
         entry.example.toLowerCase().includes(q)
       );
     });
-  }, [query, category]);
+  }, [query, category, visibleEntries]);
 
   return (
     <div className="space-y-6" data-testid="help-glossary-view">
@@ -49,7 +70,7 @@ export const HelpGlossaryView: React.FC = () => {
           </p>
         </div>
         <span className="text-xs font-mono text-muted">
-          {filtered.length} / {GLOSSARY_ENTRIES.length} terms
+          {filtered.length} / {visibleEntries.length} terms
         </span>
       </div>
 
@@ -60,7 +81,7 @@ export const HelpGlossaryView: React.FC = () => {
           How the System Works
         </h3>
         <div className="flex flex-wrap items-center gap-2">
-          {FLOW_STEPS.map((s, idx) => (
+          {visibleSteps.map((s, idx) => (
             <React.Fragment key={s.step}>
               <button
                 type="button"
@@ -73,7 +94,7 @@ export const HelpGlossaryView: React.FC = () => {
                 <div className="text-xs font-bold text-ink-light dark:text-ink-dark">{s.step}</div>
                 <div className="text-[10px] text-muted">{s.desc}</div>
               </button>
-              {idx < FLOW_STEPS.length - 1 && (
+              {idx < visibleSteps.length - 1 && (
                 <ArrowRight className="w-3.5 h-3.5 text-sage shrink-0" />
               )}
             </React.Fragment>

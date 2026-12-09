@@ -43,6 +43,7 @@ export const AiCopilotPageView: React.FC = () => {
   const { data: usageData, refetch: refetchUsage } = useQuery({
     queryKey: ['/api/ai/usage'],
     queryFn: () => apiFetch('/api/ai/usage'),
+    enabled: user?.role === 'admin',
     staleTime: 30000,
   });
 

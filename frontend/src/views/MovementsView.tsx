@@ -13,6 +13,7 @@ import {
   FileText,
 } from 'lucide-react';
 import { apiFetch, downloadFile } from '../api/client';
+import { useAuth } from '../context/AuthContext';
 import { Skeleton } from '../components/Skeleton';
 
 interface MovementRecord {
@@ -32,6 +33,7 @@ interface MovementRecord {
 }
 
 export const MovementsView: React.FC = () => {
+  const { user } = useAuth();
   const [typeFilter, setTypeFilter] = useState<'ALL' | 'IN' | 'OUT' | 'ADJUST' | 'AUDIT'>('ALL');
   const [search, setSearch] = useState('');
   const shouldReduceMotion = useReducedMotion();
@@ -90,6 +92,7 @@ export const MovementsView: React.FC = () => {
             <RefreshCw size={14} className={isFetching ? 'animate-spin' : ''} />
           </motion.button>
 
+          {user?.role !== 'storekeeper' && (
           <motion.button
             whileTap={{ scale: 0.98 }}
             onClick={() => downloadFile('/api/export/csv/movements', 'Anishka_Stock_Movements.csv')}
@@ -98,6 +101,7 @@ export const MovementsView: React.FC = () => {
             <Download size={13} />
             <span>Export CSV</span>
           </motion.button>
+          )}
         </div>
       </div>
 
