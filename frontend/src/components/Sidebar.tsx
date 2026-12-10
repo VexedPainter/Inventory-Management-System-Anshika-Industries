@@ -67,7 +67,6 @@ const NAV_ITEMS: NavItem[] = [
   { key: 'audit', label: 'Audit Trail', icon: ShieldAlert, roles: ['admin', 'manager'] },
   { key: 'users', label: 'User Accounts', icon: UserCog, roles: ['admin'] },
   { key: 'business-impact', label: 'Business Impact', icon: Calculator, roles: ['admin', 'manager'] },
-  { key: 'settings', label: 'Settings', icon: Settings, roles: ['admin'] },
   { key: 'datasets', label: 'Dataset Overview', icon: Database, roles: ['admin', 'manager', 'storekeeper'] },
   { key: 'help-glossary', label: 'Help & Glossary', icon: BookOpen, roles: ['admin', 'manager', 'storekeeper'] },
   { key: 'dev-motion', label: 'Motion System (/dev/motion)', icon: Activity, roles: ['admin'], devOnly: true },
@@ -184,7 +183,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
           {role === 'admin' && onOpenSettings && (
             <button
               onClick={onOpenSettings}
-              className="w-10 h-10 rounded-full flex items-center justify-center text-muted hover:text-ink-light dark:hover:text-ink-dark hover:bg-black/5 dark:hover:bg-white/5 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sage"
+              className={`w-10 h-10 rounded-full flex items-center justify-center transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sage ${
+                activeTab === 'settings'
+                  ? 'bg-ink-light text-white dark:bg-white dark:text-ink-light shadow-bento'
+                  : 'text-muted hover:text-ink-light dark:hover:text-ink-dark hover:bg-black/5 dark:hover:bg-white/5'
+              }`}
               title="Settings"
               aria-label="Settings"
             >
@@ -351,7 +354,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
               {/* Bottom utilities */}
               <div className="pt-2 border-t border-hairline-light dark:border-hairline-dark flex items-center justify-between text-xs">
-                {onOpenSettings && (
+                {role === 'admin' && onOpenSettings && (
                   <button
                     onClick={() => {
                       onOpenSettings();
