@@ -42,6 +42,9 @@ interface InventoryItem {
   bin_location?: string;
   status?: string;
   last_updated?: string;
+  open_po_number?: string | null;
+  open_po_status?: string | null;
+  open_po_qty?: number | null;
 }
 
 export const InventoryCatalogView: React.FC = () => {
@@ -693,6 +696,16 @@ export const InventoryCatalogView: React.FC = () => {
                             <span className="px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-black/5 dark:bg-white/10 text-muted">
                               DEAD STOCK
                             </span>
+                          )}
+                          {item.open_po_number && (
+                            <div className="mt-1">
+                              <span
+                                className="inline-block px-2 py-0.5 rounded-full text-[9px] font-semibold bg-sage/15 text-sage border border-sage/25 font-mono"
+                                title={`Open PO ${item.open_po_number} (${item.open_po_status || 'DRAFT'})`}
+                              >
+                                Reordered · {item.open_po_number} ({item.open_po_qty ?? ''})
+                              </span>
+                            </div>
                           )}
                         </td>
 

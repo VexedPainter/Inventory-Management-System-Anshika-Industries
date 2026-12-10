@@ -1729,6 +1729,18 @@ async def get_inventory(
     # Compute statuses using the shared engine
     status_map = compute_items_status_map(items, db)
 
+    # Map open POs per item so Inventory shows which items have been reordered
+    open_pos = db.query(Procurement).filter(Procurement.status.in_(["DRAFT", "APPROVED", "PARTIALLY_RECEIVED"])).order_by(Procurement.id.desc()).all()
+    open_po_by_item = {}
+    for po in open_pos:
+        for po_it in po.items:
+            if po_it.item_id not in open_po_by_item:
+                open_po_by_item[po_it.item_id] = {
+                    "po_number": po.po_number,
+                    "status": po.status,
+                    "qty": po_it.qty,
+                }
+
     # Status filter (post-query because it depends on computed status)
     if status and status.upper() in ("OK", "LOW", "CRITICAL", "OUT", "DEAD"):
         target_status = status.upper()
@@ -1738,6 +1750,7 @@ async def get_inventory(
 
     def _serialize(i):
         s = status_map.get(i.id, "OK")
+        po_info = open_po_by_item.get(i.id)
         row = {
             "id": i.id, "sku": i.sku, "name": i.name, "category": i.category,
             "unit": i.unit or "pcs", "compatible_with": i.compatible_with or "Standard",
@@ -1749,6 +1762,9 @@ async def get_inventory(
             "hsn_code": getattr(i, "hsn_code", "8466") or "8466",
             "gst_rate": getattr(i, "gst_rate", 18.0) or 18.0,
             "last_updated": i.last_updated, "is_active": i.is_active, "status": s,
+            "open_po_number": po_info["po_number"] if po_info else None,
+            "open_po_status": po_info["status"] if po_info else None,
+            "open_po_qty": po_info["qty"] if po_info else None,
         }
         if not is_sk:
             row["unit_cost"] = i.unit_cost or 0.0
@@ -2647,6 +2663,152 @@ async def get_purchase_order(
     if current_user.get("role") == "storekeeper":
         return _strip_po_prices(_po_to_dict(po))
     return _po_to_dict(po)
+
+@app.post("/api/procurement/reorder-by-status")
+async def reorder_by_status(
+    payload: dict,
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(require_roles(["admin", "manager"]))
+):
+    """Create Draft PO(s) strictly for items matching status_filter (OUT, CRITICAL, LOW, or ALL) and optional SKU list."""
+    status_filter = str(payload.get("status_filter") or "ALL").strip().upper()
+    if status_filter not in ("OUT", "CRITICAL", "LOW", "ALL"):
+        raise HTTPException(status_code=400, detail="Invalid status_filter. Must be OUT, CRITICAL, LOW, or ALL.")
+    requested_skus = {str(s).strip().upper() for s in (payload.get("skus") or []) if str(s).strip()}
+
+    all_items = db.query(Inventory).filter(Inventory.is_active == True).all()
+    status_map = compute_items_status_map(all_items, db)
+
+    matched = []
+    for it in all_items:
+        s = status_map.get(it.id, "OK")
+        if status_filter == "ALL":
+            if s not in ("OUT", "CRITICAL", "LOW"):
+                continue
+        elif s != status_filter:
+            continue
+        if requested_skus and it.sku.upper() not in requested_skus:
+            continue
+        matched.append((it, s))
+
+    if not matched:
+        return {
+            "status": "no_items",
+            "status_filter": status_filter,
+            "reordered_count": 0,
+            "po_numbers": [],
+            "items": [],
+            "message": f"No active SKUs found with status {status_filter}."
+        }
+
+    # Group matched items by supplier_id
+    by_supplier: dict = {}
+    for it, s in matched:
+        sup_id = it.supplier_id or "V001"
+        by_supplier.setdefault(sup_id, []).append((it, s))
+
+    created_pos = []
+    reordered_items = []
+    grand_total = 0.0
+    now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    base_po_count = db.query(Procurement).count()
+
+    for idx, (sup_id, sup_items) in enumerate(by_supplier.items(), start=1):
+        vendor = db.query(Vendor).filter(Vendor.id == sup_id).first() or db.query(Vendor).first()
+        v_id = vendor.id if vendor else sup_id
+        v_name = vendor.name if vendor else "Approved Supplier"
+        lead_days = vendor.lead_time_days if vendor else 3
+        po_num = f"ANI-PO-2026-{base_po_count + idx:04d}"
+        while db.query(Procurement).filter(Procurement.po_number == po_num).first():
+            base_po_count += 1
+            po_num = f"ANI-PO-2026-{base_po_count + idx:04d}"
+
+        po = Procurement(
+            po_number=po_num,
+            supplier_id=v_id,
+            status="DRAFT",
+            created_at=now_str,
+            expected_date=(datetime.date.today() + datetime.timedelta(days=lead_days)).isoformat(),
+            total_value=0.0,
+            auto_generated=False,
+            department="Central Store",
+        )
+        db.add(po)
+        db.flush()
+
+        po_total = 0.0
+        po_skus = []
+        for it, s in sup_items:
+            qty_needed = max(
+                int(getattr(it, "reorder_qty", 0) or 0),
+                max(10, int(it.reorder_level or 10) * 2 - max(0, int(it.quantity or 0))),
+            )
+            cost = float(it.unit_cost or 100.0)
+            line_tot = round(qty_needed * cost, 2)
+            po_total += line_tot
+            db.add(POItem(po_id=po.id, item_id=it.id, qty=qty_needed, unit_cost=cost))
+            po_skus.append(it.sku)
+            reordered_items.append({
+                "sku": it.sku,
+                "name": it.name,
+                "status": s,
+                "qty_ordered": qty_needed,
+                "unit_cost": cost,
+                "line_total": line_tot,
+                "supplier": v_name,
+                "po_number": po_num,
+            })
+
+        po.total_value = round(po_total, 2)
+        grand_total += po.total_value
+        created_pos.append(po)
+
+        db.add(AuditLog(
+            timestamp=now_str,
+            action="PO_CREATED",
+            user=current_user["username"],
+            target_id=po_num,
+            details=f"Targeted {status_filter} reorder PO {po_num} with {v_name} for SKUs [{', '.join(po_skus)}] (Rs. {po.total_value:,.2f})."
+        ))
+        ticket = create_activity_ticket(
+            db,
+            actor_username=current_user["username"],
+            actor_role=current_user.get("role", "manager"),
+            action_type="PO_CREATE",
+            entity_type="PO",
+            entity_ref=po_num,
+            summary=f"{current_user['username']} reordered {len(po_skus)} {status_filter} SKU(s) via {po_num} ({v_name})",
+            status="DONE",
+            meta={"po_id": po.id, "po_number": po_num, "status_filter": status_filter, "skus": po_skus, "total_value": po.total_value},
+        )
+        db.flush()
+        db.refresh(ticket)
+        await broadcast_ticket_event(manager, "created", ticket)
+
+    po_nums_str = ", ".join(p.po_number for p in created_pos)
+    sku_list_str = ", ".join(r["sku"] for r in reordered_items)
+    db.add(AuditLog(
+        timestamp=now_str,
+        action="AI_TARGETED_REORDER",
+        user=current_user["username"],
+        target_id=po_nums_str,
+        details=f"Reordered {len(reordered_items)} {status_filter} stock item(s): {sku_list_str} -> PO(s): {po_nums_str} (Total: Rs. {grand_total:,.2f})."
+    ))
+    db.commit()
+
+    for po in created_pos:
+        await manager.broadcast({"type": "po_created", "data": _po_to_dict(po)})
+    stats = _compute_stats(db)
+    await manager.broadcast({"type": "stats_update", "data": stats})
+
+    return {
+        "status": "success",
+        "status_filter": status_filter,
+        "reordered_count": len(reordered_items),
+        "po_numbers": [p.po_number for p in created_pos],
+        "items": reordered_items,
+        "total_value": round(grand_total, 2),
+    }
 
 @app.post("/api/procurement")
 async def create_purchase_order(

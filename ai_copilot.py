@@ -109,10 +109,16 @@ TOOLS_SCHEMA = [
         "type": "function",
         "function": {
             "name": "get_low_stock",
-            "description": "Get all catalog items currently in LOW, CRITICAL, or OUT of stock status (available quantity at or below minimum reorder threshold), along with supplier details and open PO status.",
+            "description": "Get catalog items in LOW, CRITICAL, or OUT of stock status (available quantity at or below minimum reorder threshold), optionally filtered to a single status (OUT, CRITICAL, LOW, or ALL).",
             "parameters": {
                 "type": "object",
-                "properties": {}
+                "properties": {
+                    "status_filter": {
+                        "type": "string",
+                        "enum": ["ALL", "OUT", "CRITICAL", "LOW"],
+                        "description": "Optional filter to restrict to ONLY OUT (out-of-stock/missing), CRITICAL, or LOW items. Defaults to ALL."
+                    }
+                }
             }
         }
     },
@@ -310,6 +316,24 @@ TOOLS_SCHEMA = [
     {
         "type": "function",
         "function": {
+            "name": "reorder_by_status",
+            "description": "Propose creating Draft Purchase Order(s) ONLY for items matching a specific stock status (OUT for out-of-stock/missing items, CRITICAL for critical items, LOW for low-buffer items, or ALL). Never includes items outside the requested status.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "status_filter": {
+                        "type": "string",
+                        "enum": ["OUT", "CRITICAL", "LOW", "ALL"],
+                        "description": "Strict stock status to reorder: OUT, CRITICAL, LOW, or ALL."
+                    }
+                },
+                "required": ["status_filter"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "create_customer",
             "description": "Create or link a B2B customer account from name, GSTIN, city, contact person, and phone. Executes automatically only when confidence >= 0.85 and GSTIN is valid; otherwise returns a proposal card.",
             "parameters": {
@@ -417,7 +441,8 @@ def execute_get_item(db: Session, sku: str) -> dict:
     }
 
 
-def execute_get_low_stock(db: Session) -> dict:
+def execute_get_low_stock(db: Session, status_filter: str = "ALL") -> dict:
+    target_filter = (status_filter or "ALL").strip().upper()
     items = db.query(Inventory).filter(Inventory.is_active == True).all()
     status_map = compute_items_status_map(items, db)
     
@@ -433,28 +458,32 @@ def execute_get_low_stock(db: Session) -> dict:
     for it in items:
         s = status_map.get(it.id, "OK")
         avail = (it.quantity or 0) - (getattr(it, "reserved_qty", 0) or 0)
-        if s in ("OUT", "CRITICAL", "LOW") or avail <= it.reorder_level:
-            low_list.append({
-                "id": it.id,
-                "sku": it.sku,
-                "name": it.name,
-                "category": it.category,
-                "unit": getattr(it, "unit", "units") or "units",
-                "quantity_on_hand": it.quantity,
-                "available_quantity": avail,
-                "reorder_level": it.reorder_level,
-                "reorder_qty": it.reorder_qty,
-                "unit_cost": getattr(it, "unit_cost", 100.0) or 100.0,
-                "supplier_id": getattr(it, "supplier_id", 1) or 1,
-                "status": s,
-                "supplier": it.supplier.name if it.supplier else "Authorized OEM",
-                "has_open_po": it.sku in items_on_po
-            })
+        if target_filter in ("OUT", "CRITICAL", "LOW"):
+            if s != target_filter:
+                continue
+        elif not (s in ("OUT", "CRITICAL", "LOW") or avail <= it.reorder_level):
+            continue
+        low_list.append({
+            "id": it.id,
+            "sku": it.sku,
+            "name": it.name,
+            "category": it.category,
+            "unit": getattr(it, "unit", "units") or "units",
+            "quantity_on_hand": it.quantity,
+            "available_quantity": avail,
+            "reorder_level": it.reorder_level,
+            "reorder_qty": it.reorder_qty,
+            "unit_cost": getattr(it, "unit_cost", 100.0) or 100.0,
+            "supplier_id": getattr(it, "supplier_id", 1) or 1,
+            "status": s,
+            "supplier": it.supplier.name if it.supplier else "Authorized OEM",
+            "has_open_po": it.sku in items_on_po
+        })
 
     # Sort: OUT first, then CRITICAL, then LOW
     order_prio = {"OUT": 0, "CRITICAL": 1, "LOW": 2}
     low_list.sort(key=lambda x: (order_prio.get(x["status"], 3), x["available_quantity"]))
-    return {"total_low_stock": len(low_list), "items": low_list}
+    return {"total_low_stock": len(low_list), "status_filter": target_filter, "items": low_list}
 
 
 def execute_get_forecast(db: Session, sku: str) -> dict:
@@ -733,7 +762,7 @@ def execute_create_draft_po(db: Session, supplier: str, lines: list) -> dict:
                 "item": validated_lines[0]["name"] if validated_lines else "Welding Spares",
                 "amount": est_total,
                 "expected_date": (datetime.date.today() + datetime.timedelta(days=vendor.lead_time_days if vendor else 3)).isoformat(),
-                "items": [{"sku": it["sku"], "quantity": it["quantity"]} for it in validated_lines]
+                "items": [{"sku": it["sku"], "qty": it["quantity"]} for it in validated_lines]
             }
         }
     }
@@ -864,6 +893,69 @@ def execute_apply_reorder_level(db: Session, sku: str, new_level: int) -> dict:
     }
 
 
+def parse_reorder_status_filter(q: str) -> str:
+    """Detect whether the user asked specifically for OUT, CRITICAL, LOW, or ALL."""
+    ql = (q or "").lower()
+    if any(k in ql for k in ["out of stock", "out of stocks", "out-of-stock", "out-of-stocks", "missing", "zero stock", "0 stock", "nil stock", "khatam", "only out", "sirf out"]):
+        return "OUT"
+    if "critical" in ql or "nazuk" in ql or "क्रिटिकल" in ql:
+        return "CRITICAL"
+    if any(k in ql for k in ["only low", "sirf low", "low buffer"]):
+        return "LOW"
+    if "low" in ql and "all" not in ql:
+        return "LOW"
+    return "ALL"
+
+
+def execute_reorder_by_status(db: Session, status_filter: str = "ALL") -> dict:
+    """Prepare a Draft PO proposal strictly for items matching status_filter (OUT, CRITICAL, LOW, or ALL)."""
+    sf = (status_filter or "ALL").strip().upper()
+    if sf not in ("OUT", "CRITICAL", "LOW", "ALL"):
+        sf = "ALL"
+    data = execute_get_low_stock(db, status_filter=sf)
+    items = data.get("items", [])
+    if not items:
+        return {"status": "no_items", "status_filter": sf, "items": [], "total_est_cost": 0.0}
+
+    plan_items = []
+    est_total = 0.0
+    for it in items:
+        qty_needed = max(
+            int(it.get("reorder_qty") or 0),
+            max(10, int(it.get("reorder_level") or 10) * 2 - max(0, int(it.get("quantity_on_hand") or 0))),
+        )
+        cost = float(it.get("unit_cost") or 100.0)
+        line_tot = round(qty_needed * cost, 2)
+        est_total += line_tot
+        plan_items.append({
+            **it,
+            "qty_to_order": qty_needed,
+            "est_cost": line_tot,
+        })
+
+    sku_list = [p["sku"] for p in plan_items]
+    label = {"OUT": "Out-of-Stock / Missing", "CRITICAL": "Critical", "LOW": "Low Buffer", "ALL": "Low / Critical / Out"}.get(sf, sf)
+    summary = f"Reorder ONLY {len(plan_items)} {label} SKU(s): {', '.join(sku_list[:5])}{'...' if len(sku_list) > 5 else ''} (Est. ₹{est_total:,.2f})"
+    return {
+        "status": "action_required",
+        "status_filter": sf,
+        "items": plan_items,
+        "total_est_cost": round(est_total, 2),
+        "proposed_action": {
+            "action": "reorder_by_status",
+            "action_type": "create_draft_po",
+            "summary": summary,
+            "endpoint": "/api/procurement/reorder-by-status",
+            "method": "POST",
+            "requires_role": ["admin", "manager"],
+            "payload": {
+                "status_filter": sf,
+                "skus": sku_list,
+            },
+        },
+    }
+
+
 def execute_create_customer(
     db: Session,
     *,
@@ -972,7 +1064,9 @@ def execute_tool(tool_name: str, args: dict, db: Session, user: str = "manager",
         elif tool_name == "get_item":
             return execute_get_item(db, args.get("sku", ""))
         elif tool_name == "get_low_stock":
-            return execute_get_low_stock(db)
+            return execute_get_low_stock(db, args.get("status_filter", "ALL"))
+        elif tool_name == "reorder_by_status":
+            return execute_reorder_by_status(db, args.get("status_filter", "ALL"))
         elif tool_name == "get_forecast":
             return execute_get_forecast(db, args.get("sku", ""))
         elif tool_name == "list_open_pos":
@@ -1338,52 +1432,38 @@ def _run_fallback_agent_impl(user_message: str, db: Session, user: str = "storek
 
     # 0-H. HINGLISH / HINDI intent shortcuts (checked before English handlers)
 
-    # H-b: "stock order karna hai / kaise kare / reorder karo" → reorder guidance (low-stock list + draft PO proposal)
+    # H-b: "stock order karna hai / kaise kare / reorder karo" → targeted reorder proposal by status
     if any(k in q for k in ["order karna", "order kaise", "kaise kare", "stock order", "reorder karna", "reorder karo", "purchase karna", "maal mangao", "maal order"]):
-        data = execute_get_low_stock(db)
-        tool_calls.append({"tool": "get_low_stock", "args": {}})
-        items = data.get("items", [])
+        sf = parse_reorder_status_filter(q)
+        plan = execute_reorder_by_status(db, status_filter=sf)
+        tool_calls.append({"tool": "get_low_stock", "args": {"status_filter": sf}})
+        tool_calls.append({"tool": "reorder_by_status", "args": {"status_filter": sf}})
+        items = plan.get("items", [])
         if items:
-            top_item = items[0]
-            reorder_qty = top_item.get("suggested_reorder_level") or max(50, top_item.get("reorder_level", 20) * 2)
-            proposed_action = {
-                "action_type": "create_draft_po",
-                "endpoint": "/api/procurement/orders",
-                "method": "POST",
-                "payload": {
-                    "vendor_id": top_item.get("supplier_id") or 1,
-                    "items": [{
-                        "item_id": top_item.get("id", 1),
-                        "quantity": reorder_qty,
-                        "unit_cost": top_item.get("unit_cost", 100.0)
-                    }],
-                    "notes": f"Reorder draft via AI Copilot for {top_item['sku']}"
-                },
-                "summary": f"Create Draft PO for {top_item['name']} ({top_item['sku']}) — Qty: {reorder_qty}"
-            }
+            proposed_action = plan["proposed_action"]
             if is_hindi_script:
-                lines = ["**स्टॉक रीऑर्डर मार्गदर्शन (Reorder Guidance):**\n", "ये आइटम्स अभी कम हैं, इनके लिए PO बनाना चाहिए:\n"]
-                for it in items[:5]:
-                    lines.append(f"- **{it['name']}** (`{it['sku']}`): स्टॉक **{it['quantity_on_hand']} {it.get('unit', 'units')}** (रीऑर्डर सीमा: {it['reorder_level']})")
-                lines.append(f"\nमैंने सबसे मुख्य आइटम `{top_item['sku']}` के लिए ड्राफ्ट PO तैयार किया है। पुष्टि के लिए नीचे कार्ड देखें।")
+                lines = [f"**लक्षित स्टॉक रीऑर्डर प्रस्ताव ({sf} — {len(items)} आइटम्स):**\n"]
+                for it in items:
+                    lines.append(f"- **{it['name']}** (`{it['sku']}`): अभी **{it['quantity_on_hand']}** · ऑर्डर मात्रा **{it['qty_to_order']}** · सप्लायर: **{it['supplier']}** [{it['status']}]")
+                lines.append(f"\nअनुमानित कुल: **₹{plan['total_est_cost']:,.2f}**। केवल इन **{len(items)}** आइटम्स के लिए Draft PO बनाने हेतु नीचे Approve करें।")
             elif is_hinglish:
-                lines = ["**Stock Reorder Guidance:**\n", "Yeh items abhi low hain jinhe reorder karna chahiye:\n"]
-                for it in items[:5]:
-                    lines.append(f"- **{it['name']}** (`{it['sku']}`): Stock **{it['quantity_on_hand']} {it.get('unit', 'units')}** (Reorder level: {it['reorder_level']})")
-                lines.append(f"\nMaine sabse critical item `{top_item['sku']}` ke liye draft PO proposal create kar diya hai. Niche card mein approve kar sakte hain.")
+                lines = [f"**Targeted Reorder Proposal ({sf} — {len(items)} item(s)):**\n"]
+                for it in items:
+                    lines.append(f"- **{it['name']}** (`{it['sku']}`): Stock **{it['quantity_on_hand']}** · Order Qty **{it['qty_to_order']}** · Supplier: **{it['supplier']}** [{it['status']}]")
+                lines.append(f"\nEstimated Total: **₹{plan['total_est_cost']:,.2f}**. Sirf in **{len(items)}** {sf} items ke liye PO create karne ke liye niche Approve karein.")
             else:
-                lines = ["**Reorder Guidance (Low Stock & Draft PO):**\n", "The following items require replenishment:\n"]
-                for it in items[:5]:
-                    lines.append(f"- **{it['name']}** (`{it['sku']}`): Available **{it['quantity_on_hand']} {it.get('unit', 'units')}** (Reorder threshold: {it['reorder_level']})")
-                lines.append(f"\nI have prepared a draft PO proposal for `{top_item['sku']}`. Please review below.")
+                lines = [f"**Targeted Reorder Proposal ({sf} — {len(items)} SKU(s)):**\n"]
+                for it in items:
+                    lines.append(f"- **{it['name']}** (`{it['sku']}`): Available **{it['available_quantity']}** · Reorder Qty **{it['qty_to_order']}** · Supplier: **{it['supplier']}** [{it['status']}]")
+                lines.append(f"\nEstimated Total: **₹{plan['total_est_cost']:,.2f}**. Approve below to create Draft PO(s) ONLY for these **{len(items)}** `{sf}` item(s) and record in the Audit Log.")
             narrative = "\n".join(lines)
         else:
             if is_hindi_script:
-                narrative = "सभी आइटम्स का स्टॉक पर्याप्त है। अभी किसी नए PO की आवश्यकता नहीं है।"
+                narrative = f"अभी `{sf}` स्थिति में कोई आइटम नहीं है। किसी नए PO की आवश्यकता नहीं है।"
             elif is_hinglish:
-                narrative = "Abhi sab items ka stock sufficient hai. Kisi naye PO ki zaroorat nahi hai."
+                narrative = f"Abhi `{sf}` status mein koi item nahi hai. Kisi naye PO ki zaroorat nahi hai."
             else:
-                narrative = "All inventory items are currently above reorder thresholds. No replenishment POs needed."
+                narrative = f"No items currently have status `{sf}`. No replenishment POs needed."
         return {"response": narrative, "model": "grounded-fallback-agent", "tokens_used": 90, "tool_calls": tool_calls, "proposed_action": proposed_action, "status": "success", "mode": "offline"}
 
     # H-a: "kitna stock / kitna bacha" → item search or low stock
@@ -1608,25 +1688,60 @@ def _run_fallback_agent_impl(user_message: str, db: Session, user: str = "storek
             narrative = f"I have prepared a proposed update to set the reorder threshold of `{sku}` to **{lvl} units**. Please confirm below."
             return {"response": narrative, "model": "grounded-fallback-agent", "tokens_used": 60, "tool_calls": tool_calls, "proposed_action": proposed_action, "status": "success"}
 
-    # 5. READ: Low stock & Reorder suggestions
-    if any(k in q for k in ["low stock", "low on stock", "zero stock", "reorder", "replenish", "kitna bacha", "khatam", "shortage"]):
-        data = execute_get_low_stock(db)
-        tool_calls.append({"tool": "get_low_stock", "args": {}})
+    # 5-A. WRITE/PROPOSE: Targeted reorder / replace by status (e.g. "reorder only the out of stocks", "reorder missing stocks", "reorder critical stocks")
+    is_read_question = any(k in q for k in ["how many", "kitne", "which ", "kaun", "list ", "show ", "what should", "kya reorder", "status"])
+    is_reorder_action = (
+        any(k in q for k in ["reorder", "re-order", "re order", "replenish", "restock"])
+        or ("replace" in q and any(k in q for k in ["stock", "critical", "out", "missing", "low", "item", "sku"]))
+    )
+    if is_reorder_action and not is_read_question:
+        sf = parse_reorder_status_filter(q)
+        plan = execute_reorder_by_status(db, status_filter=sf)
+        tool_calls.append({"tool": "get_low_stock", "args": {"status_filter": sf}})
+        tool_calls.append({"tool": "reorder_by_status", "args": {"status_filter": sf}})
+        items = plan.get("items", [])
+        if not items:
+            narrative = f"No active SKUs currently have `{sf}` status. Nothing to reorder."
+            return {"response": narrative, "model": "grounded-fallback-agent", "tokens_used": 70, "tool_calls": tool_calls, "proposed_action": None, "status": "success"}
+        label = {"OUT": "Out-of-Stock / Missing", "CRITICAL": "Critical", "LOW": "Low Buffer", "ALL": "Low / Critical / Out"}.get(sf, sf)
+        lines = [f"**Targeted Reorder Plan — ONLY {label} ({len(items)} SKU(s)):**\n"]
+        for it in items:
+            po_str = " · Open PO Active" if it.get("has_open_po") else ""
+            lines.append(
+                f"- **{it['name']}** (`{it['sku']}`): **{it['available_quantity']} available** · "
+                f"Order Qty: **{it['qty_to_order']}** (Est. ₹{it['est_cost']:,.2f}) · Supplier: **{it['supplier']}** [{it['status']}]{po_str}"
+            )
+        lines.append(f"\n**Estimated Total:** ₹{plan['total_est_cost']:,.2f}. Click **Approve** below to raise Draft PO(s) ONLY for these **{len(items)}** `{sf}` item(s), log to Audit Trail, and show them as Reordered in Inventory.")
+        return {
+            "response": "\n".join(lines),
+            "model": "grounded-fallback-agent",
+            "tokens_used": 115,
+            "tool_calls": tool_calls,
+            "proposed_action": plan["proposed_action"],
+            "status": "success",
+        }
+
+    # 5-B. READ: Low stock & Reorder suggestions (respecting status filter if asked)
+    if any(k in q for k in ["low stock", "low on stock", "zero stock", "out of stock", "missing stock", "critical stock", "reorder", "replenish", "kitna bacha", "khatam", "shortage"]):
+        sf = parse_reorder_status_filter(q)
+        data = execute_get_low_stock(db, status_filter=sf)
+        tool_calls.append({"tool": "get_low_stock", "args": {"status_filter": sf}})
         items = data["items"]
         if not items:
-            narrative = "All inventory items currently exceed minimum safety thresholds. No critical reorders needed."
+            narrative = "All inventory items currently exceed minimum safety thresholds. No critical reorders needed." if sf == "ALL" else f"No active items currently have `{sf}` status."
         else:
+            scope_lbl = f"{sf} " if sf != "ALL" else ""
             if is_hindi_script:
-                lines = [f"**तत्काल रीऑर्डर सूची (कुल {len(items)} आइटम्स लो-स्टॉक में हैं):**\n"]
-                for it in items[:6]:
+                lines = [f"**{scope_lbl}रीऑर्डर सूची (कुल {len(items)} आइटम्स):**\n"]
+                for it in items[:8]:
                     lines.append(f"- **{it['name']}** (`{it['sku']}`): स्टॉक में **{it['available_quantity']}** उपलब्ध (न्यूनतम स्तर: {it['reorder_level']}) | सप्लायर: **{it['supplier']}** [{it['status']}]")
             elif is_hinglish:
-                lines = [f"**Replenishment Advisory (Total {len(items)} items below reorder level):**\n"]
-                for it in items[:6]:
+                lines = [f"**{scope_lbl}Replenishment Advisory (Total {len(items)} items):**\n"]
+                for it in items[:8]:
                     lines.append(f"- **{it['name']}** (`{it['sku']}`): **{it['available_quantity']} units** available (Min Level: {it['reorder_level']}). Supplier: **{it['supplier']}** [{it['status']}]")
             else:
-                lines = [f"**Urgent Replenishment Advisory ({len(items)} SKUs at/below reorder threshold):**\n"]
-                for it in items[:6]:
+                lines = [f"**Urgent {scope_lbl}Replenishment Advisory ({len(items)} SKUs):**\n"]
+                for it in items[:8]:
                     po_str = " · Open PO Active" if it['has_open_po'] else ""
                     lines.append(f"- **{it['name']}** (`{it['sku']}`): **{it['available_quantity']} units available** (Min: {it['reorder_level']}). Supplier: **{it['supplier']}** [{it['status']}]{po_str}")
             narrative = "\n".join(lines)
